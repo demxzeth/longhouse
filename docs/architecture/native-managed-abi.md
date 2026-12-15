@@ -62,20 +62,37 @@ All enums are `int32_t`-sized on Win64.
 | `LH_HOOK_PREFIX` | `0` |
 | `LH_HOOK_POSTFIX` | `1` |
 
+### `LhTextInputEventKind`
+| Name | Value | Meaning |
+|---|---:|---|
+| `LH_TEXT_INPUT_CHAR` | `0` | Unicode character (`WM_CHAR`) |
+| `LH_TEXT_INPUT_BACKSPACE` | `1` | Backspace key |
+| `LH_TEXT_INPUT_ENTER` | `2` | Enter / Return key |
+| `LH_TEXT_INPUT_ESCAPE` | `3` | Escape key |
+| `LH_TEXT_INPUT_PASTE_UTF8` | `4` | Clipboard paste (`utf8_payload` contains UTF-8 text) |
+| `LH_TEXT_INPUT_FOCUS_LOST` | `5` | Window lost focus (`WM_KILLFOCUS`) |
+| `LH_TEXT_INPUT_ARROW_UP` | `6` | Up arrow key |
+| `LH_TEXT_INPUT_ARROW_DOWN` | `7` | Down arrow key |
+
 ---
 
-## 3. `LhHostApi` Table (`392` bytes on Win64)
+## 3. `LhHostApi` Table (`464` bytes on Win64)
 
 `LhHostApi` is verified at compile time with:
 ```c
-static_assert(sizeof(LhHostApi) == 8 + 48 * sizeof(void*),
+static_assert(sizeof(LhHostApi) == 8 + 57 * sizeof(void*),
     "LhHostApi layout must have no unexpected padding on Win64");
 ```
+
+### UTF-8 Buffer Return Semantics (`snprintf`-style)
+Functions that write a null-terminated UTF-8 string into a caller-supplied `(char* buffer, int32_t buffer_size)` (such as `get_object_name`, `get_object_full_name`, `fname_to_string`, `ftext_to_string`, `get_widget_text`, `read_object_string_property`, `export_class_metadata`, and `export_class_metadata_ex`) follow `snprintf` length semantics:
+- On success, they return the **full untruncated UTF-8 byte length** (excluding the null terminator), or `< 0` (`LhStatus`) on error.
+- If the return value `needed >= buffer_size`, the output was truncated to fit `buffer_size - 1` bytes + NUL; callers (such as `NativeHostBridge.ReadUtf8Buffer`) allocate `needed + 1` bytes and re-invoke to retrieve the complete string.
 
 ### Header Fields
 | Field | Type | Description |
 |---|---|---|
-| `struct_size` | `uint32_t` | `sizeof(LhHostApi)` (`392` on Win64) |
+| `struct_size` | `uint32_t` | `sizeof(LhHostApi)` (`464` on Win64) |
 | `abi_version` | `uint32_t` | `LH_ABI_VERSION` (`0x00000100u`) |
 
 ### Logging
@@ -167,8 +184,8 @@ typedef void (*LhGameThreadTaskCallback)(void* user_data);
 | Field | Signature | Description |
 |---|---|---|
 | `get_property_offset` | `int32_t (*)(void* ustruct, const char* prop_name, int32_t* out_offset, int32_t* out_element_size)` | Look up `FProperty` offset and element size on a `UStruct` / `UClass` |
-| `read_object_property` | `int32_t (*)(void* uobject, const char* prop_name, void* out_buffer, int32_t buffer_size)` | Read a property value from `uobject` into `out_buffer` |
-| `write_object_property` | `int32_t (*)(void* uobject, const char* prop_name, const void* in_buffer, int32_t buffer_size)` | Write a property value from `in_buffer` into `uobject` |
+| `read_object_property` | `int32_t (*)(void* uobject, const char* prop_name, void* out_buffer, int32_t buffer_size)` | Read a property value from `uobject` into `out_buffer` (handles `FBoolProperty` bitfields safely via `ByteOffset` / `FieldMask`) |
+| `write_object_property` | `int32_t (*)(void* uobject, const char* prop_name, const void* in_buffer, int32_t buffer_size)` | Write a property value from `in_buffer` into `uobject` (preserves sibling bits on `FBoolProperty` bitfields) |
 | `string_to_ftext` | `int32_t (*)(const char* utf8_text, void* out_ftext_buffer, int32_t buffer_size)` | Convert UTF-8 text into a 24-byte UE4.27/UE5 `FText` via `UKismetTextLibrary::Conv_StringToText` |
 | `set_widget_text` | `int32_t (*)(void* text_block_or_widget, const char* utf8_text)` | Set UTF-8 text on a `UTextBlock` or widget exposing `SetText` / `SetNPCText` |
 | `enqueue_game_thread_task` | `int32_t (*)(LhGameThreadTaskCallback callback, void* user_data)` | Queue a callback to be drained safely on the UE Game Thread during `ProcessEvent` |
@@ -213,11 +230,33 @@ typedef void (*LhModDropdownChangedCallback)(
 ```c
 typedef void (*LhTickCallback)(float delta_seconds, void* user_data);
 
-// key_flags bitmask: bit 0 = is_down, bit 1 = Ctrl, bit 2 = Shift, bit 3 = Alt
+// key_flags bitmask: bit 0 = is_down, bit 1 = Ctrl, bit 2 = Shift, bit 3 = Alt.
+// When key_flags == -1 (virtual_key == 0), signals FocusLost / release all held keys.
 typedef void (*LhKeyCallback)(int32_t virtual_key, int32_t key_flags, void* user_data);
 ```
 
 | Field | Signature | Description |
 |---|---|---|
 | `register_tick_callback` | `int32_t (*)(LhTickCallback callback, void* user_data)` | Register a ~60 Hz Game Thread tick callback invoked from `ProcessEvent` |
-| `register_key_callback` | `int32_t (*)(LhKeyCallback callback, void* user_data)` | Register a keyboard event callback (`WM_KEYDOWN` / `WM_KEYUP` with `key_flags` bitmask from `wndproc_hook`) |
+| `register_key_callback` | `int32_t (*)(LhKeyCallback callback, void* user_data)` | Register a keyboard event callback (`WM_KEYDOWN` / `WM_KEYUP` with `key_flags` bitmask, plus `WM_KILLFOCUS` with `key_flags == -1`) |
+
+### Wave 1+2 Extended Reflection, DataTable & Text Input Capture
+```c
+typedef void (*LhTextInputCallback)(
+    int32_t event_kind,
+    uint32_t char_or_vk,
+    const char* utf8_payload,
+    void* user_data);
+```
+
+| Field | Signature | Description |
+|---|---|---|
+| `get_function_info` | `int32_t (*)(void* ufunction, int32_t* out_parms_size, int32_t* out_num_parms, uint32_t* out_function_flags, int32_t* out_return_offset)` | Inspect a `UFunction` to query auto-computed `ParmsSize` (for safe `ProcessEvent` parameter buffers), parameter count, `FunctionFlags`, and `ReturnValueOffset` |
+| `find_live_instances` | `int32_t (*)(void* target_uclass, int32_t require_persistent_level, void** out_objects, int32_t max_objects)` | Enumerate live non-CDO `UObject*` instances of `target_uclass` (optionally filtered to `PersistentLevel`), returning total count found |
+| `get_array_element_info` | `int32_t (*)(void* uobject, const char* prop_name, int32_t* out_element_size, void** out_inner_ustruct)` | Query `FArrayProperty::Inner` element byte size and inner `UStruct*` (when elements are `FStructProperty`) |
+| `read_array_element_raw` | `int32_t (*)(void* uobject, const char* prop_name, int32_t index, void* out_buffer, int32_t buffer_size)` | Copy raw bytes of element `index` from a `TArray` property into `out_buffer` |
+| `write_object_string_property` | `int32_t (*)(void* uobject, const char* prop_name, const char* utf8_value)` | Write a UTF-8 string into an `FText` or `FString` `FProperty` on `uobject` |
+| `find_datatable_row` | `int32_t (*)(void* udatatable, uint64_t row_fname, void** out_row_data_ptr, void** out_row_ustruct)` | Look up a row by packed `FName` in a `UDataTable` (`RowMap`), returning the raw row struct pointer and `RowStruct` `UStruct*` |
+| `set_text_input_capture` | `int32_t (*)(int32_t enabled, LhTextInputCallback callback, void* user_data)` | Enable or disable exclusive `WndProc` text-input capture (`WM_CHAR`, `WM_KEYDOWN`, Ctrl+V paste, `WM_KILLFOCUS`) |
+| `fname_find_or_add` | `uint64_t (*)(const char* utf8_name, int32_t allow_create)` | Look up a packed `FName` (`uint64_t`) from UTF-8; when `allow_create != 0`, allocates in `FNamePool` if absent |
+| `export_class_metadata_ex` | `int32_t (*)(void* uclass, int32_t include_super, char* out_json, int32_t buffer_size)` | Export `UClass` metadata as UTF-8 JSON (`snprintf` length semantics), optionally walking the full `SuperStruct` inheritance chain when `include_super != 0` |

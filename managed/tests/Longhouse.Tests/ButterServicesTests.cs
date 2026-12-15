@@ -1,4 +1,5 @@
 using Longhouse.Butter;
+using Longhouse.Interop;
 using Xunit;
 
 namespace Longhouse.Tests;
@@ -198,5 +199,151 @@ public class ButterServicesTests
                 Directory.Delete(tempDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void HotkeyService_RegisterHold_HandlesPressRepeatReleaseAndFocusLost()
+    {
+        var hotkeys = new HotkeyService();
+        int pressed = 0;
+        int released = 0;
+
+        using var reg = hotkeys.RegisterHold(
+            "ptt",
+            0x56 /* V */,
+            KeyModifiers.Shift,
+            () => pressed++,
+            () => released++);
+
+        // Wrong modifiers should not trigger
+        Assert.False(hotkeys.ProcessKeyEvent(0x56, KeyModifiers.None, isDown: true));
+        Assert.Equal(0, pressed);
+
+        // Press triggers once; auto-repeat while held does not re-trigger
+        Assert.True(hotkeys.ProcessKeyEvent(0x56, KeyModifiers.Shift, isDown: true));
+        Assert.False(hotkeys.ProcessKeyEvent(0x56, KeyModifiers.Shift, isDown: true));
+        Assert.Equal(1, pressed);
+        Assert.Equal(0, released);
+
+        // Key-up releases even if Shift was released first
+        Assert.True(hotkeys.ProcessKeyEvent(0x56, KeyModifiers.None, isDown: false));
+        Assert.Equal(1, released);
+
+        // Press again, then simulate WM_KILLFOCUS via ReleaseAllHeld()
+        Assert.True(hotkeys.ProcessKeyEvent(0x56, KeyModifiers.Shift, isDown: true));
+        Assert.Equal(2, pressed);
+        hotkeys.ReleaseAllHeld();
+        Assert.Equal(2, released);
+
+        // Calling ReleaseAllHeld again is a no-op
+        hotkeys.ReleaseAllHeld();
+        Assert.Equal(2, released);
+    }
+
+    private sealed class RecordingTextInputHandler : ITextInputSessionHandler
+    {
+        public readonly List<string> Changes = new();
+        public string? Submitted;
+        public string? Cancelled;
+        public int ArrowUpCount;
+        public int ArrowDownCount;
+
+        public void OnTextChanged(string currentText) => Changes.Add(currentText);
+        public void OnSubmitted(string finalText) => Submitted = finalText;
+        public void OnCancelled(string currentText) => Cancelled = currentText;
+        public void OnArrowUp() => ArrowUpCount++;
+        public void OnArrowDown() => ArrowDownCount++;
+    }
+
+    [Fact]
+    public void TextInputService_CapturesTypingBackspacePasteAndSubmit()
+    {
+        bool nativeEnabled = false;
+        Action<LhTextInputEventKind, uint, string?>? nativeCb = null;
+
+        var svc = new TextInputService((enabled, cb) =>
+        {
+            nativeEnabled = enabled;
+            nativeCb = cb;
+            return LhStatus.Ok;
+        });
+
+        var handler = new RecordingTextInputHandler();
+        using var session = svc.BeginCapture(new TextInputCaptureOptions(InitialText: "Hi", MaxLength: 10), handler);
+
+        Assert.True(svc.IsCapturing);
+        Assert.True(nativeEnabled);
+        Assert.NotNull(nativeCb);
+        Assert.Equal("Hi", svc.CurrentText);
+
+        nativeCb!(LhTextInputEventKind.Char, '!', null);
+        Assert.Equal("Hi!", svc.CurrentText);
+
+        nativeCb(LhTextInputEventKind.Backspace, 0, null);
+        Assert.Equal("Hi", svc.CurrentText);
+
+        nativeCb(LhTextInputEventKind.PasteUtf8, 0, " there, world");
+        Assert.Equal("Hi there, ", svc.CurrentText); // clamped to MaxLength=10
+
+        nativeCb(LhTextInputEventKind.ArrowUp, 0, null);
+        nativeCb(LhTextInputEventKind.ArrowDown, 0, null);
+        Assert.Equal(1, handler.ArrowUpCount);
+        Assert.Equal(1, handler.ArrowDownCount);
+
+        nativeCb(LhTextInputEventKind.Enter, 0, null);
+        Assert.False(svc.IsCapturing);
+        Assert.False(nativeEnabled);
+        Assert.Equal("Hi there, ", handler.Submitted);
+        Assert.Null(handler.Cancelled);
+    }
+
+    [Fact]
+    public void TextInputService_CancelsOnEscapeAndFocusLost()
+    {
+        bool nativeEnabled = false;
+        Action<LhTextInputEventKind, uint, string?>? nativeCb = null;
+
+        var svc = new TextInputService((enabled, cb) =>
+        {
+            nativeEnabled = enabled;
+            nativeCb = cb;
+            return LhStatus.Ok;
+        });
+
+        var h1 = new RecordingTextInputHandler();
+        using (svc.BeginCapture(new TextInputCaptureOptions(InitialText: "abc"), h1))
+        {
+            nativeCb!(LhTextInputEventKind.Escape, 0, null);
+            Assert.False(svc.IsCapturing);
+            Assert.False(nativeEnabled);
+            Assert.Equal("abc", h1.Cancelled);
+        }
+
+        var h2 = new RecordingTextInputHandler();
+        using (svc.BeginCapture(new TextInputCaptureOptions(InitialText: "xyz"), h2))
+        {
+            nativeCb!(LhTextInputEventKind.FocusLost, 0, null);
+            Assert.False(svc.IsCapturing);
+            Assert.False(nativeEnabled);
+            Assert.Equal("xyz", h2.Cancelled);
+        }
+    }
+
+    [Fact]
+    public void GameLifecycle_PublishesHourChangedEvent()
+    {
+        var bus = new EventBus();
+        var lifecycle = new GameLifecycleService(bus);
+        HourChangedEvent? captured = null;
+
+        using var sub = bus.Subscribe<HourChangedEvent>(e => captured = e);
+        lifecycle.NotifyHourChanged(14, 2, Season.Summer, 3);
+
+        Assert.NotNull(captured);
+        Assert.Equal(14, lifecycle.CurrentHour);
+        Assert.Equal(14, captured!.NewHour);
+        Assert.Equal(2, captured.CurrentDay);
+        Assert.Equal(Season.Summer, captured.CurrentSeason);
+        Assert.Equal(3, captured.Year);
     }
 }

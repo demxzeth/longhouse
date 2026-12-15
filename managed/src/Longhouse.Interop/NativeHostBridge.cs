@@ -20,6 +20,8 @@ public static unsafe class NativeHostBridge
     private static long _nextTaskToken;
     private static Action<float>? _tickCallback;
     private static Action<int, int>? _keyCallback;
+    private static Action<int, bool, LhKeyModifiers, bool>? _keyEventCallback;
+    private static Action<LhTextInputEventKind, uint, string?>? _textInputCallback;
 
     public static bool IsInitialized => _initialized;
 
@@ -56,6 +58,8 @@ public static unsafe class NativeHostBridge
         _gameThreadTasks.Clear();
         _tickCallback = null;
         _keyCallback = null;
+        _keyEventCallback = null;
+        _textInputCallback = null;
     }
 
     public static void Log(LhLogLevel level, string category, string message)
@@ -622,17 +626,17 @@ public static unsafe class NativeHostBridge
         WithUtf8(propName, pName =>
         {
             byte* localBuf = stackalloc byte[512];
-            int len = _hostApi.ReadObjectStringProperty(uobject, pName, localBuf, 512);
-            if (len >= 0)
+            int needed = _hostApi.ReadObjectStringProperty(uobject, pName, localBuf, 512);
+            if (needed >= 0)
             {
-                if (len < 511)
+                if (needed < 512)
                 {
-                    captured = Encoding.UTF8.GetString(localBuf, len);
+                    captured = Encoding.UTF8.GetString(localBuf, needed);
                     ok = true;
                 }
                 else
                 {
-                    int largerSize = Math.Max(len + 1, 2048);
+                    int largerSize = needed + 1;
                     byte[] heap = new byte[largerSize];
                     fixed (byte* pHeap = heap)
                     {
@@ -771,12 +775,231 @@ public static unsafe class NativeHostBridge
     public static LhStatus RegisterKeyCallback(Action<int, int> callback)
     {
         _keyCallback = callback ?? throw new ArgumentNullException(nameof(callback));
+        _keyEventCallback = null;
         if (!_initialized || _hostApi.RegisterKeyCallback == null)
         {
             return LhStatus.NotInitialized;
         }
 
         return (LhStatus)_hostApi.RegisterKeyCallback(&OnNativeKey, 0);
+    }
+
+    public static LhStatus RegisterKeyCallback(Action<int, bool, LhKeyModifiers, bool> callback)
+    {
+        _keyEventCallback = callback ?? throw new ArgumentNullException(nameof(callback));
+        _keyCallback = null;
+        if (!_initialized || _hostApi.RegisterKeyCallback == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        return (LhStatus)_hostApi.RegisterKeyCallback(&OnNativeKey, 0);
+    }
+
+    public static bool TryGetFunctionInfo(
+        nint ufunction,
+        out int parmsSize,
+        out int numParms,
+        out uint functionFlags,
+        out int returnOffset)
+    {
+        parmsSize = 0;
+        numParms = 0;
+        functionFlags = 0;
+        returnOffset = -1;
+        if (!_initialized || _hostApi.GetFunctionInfo == null || ufunction == 0)
+        {
+            return false;
+        }
+
+        int localParmsSize = 0;
+        int localNumParms = 0;
+        uint localFlags = 0;
+        int localReturnOffset = -1;
+        int status = _hostApi.GetFunctionInfo(
+            ufunction,
+            &localParmsSize,
+            &localNumParms,
+            &localFlags,
+            &localReturnOffset);
+        if (status == (int)LhStatus.Ok)
+        {
+            parmsSize = localParmsSize;
+            numParms = localNumParms;
+            functionFlags = localFlags;
+            returnOffset = localReturnOffset;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static nint[] FindLiveInstances(nint targetUClass, bool requirePersistentLevel = true, int maxObjects = 4096)
+    {
+        if (!_initialized || _hostApi.FindLiveInstances == null || targetUClass == 0 || maxObjects <= 0)
+        {
+            return Array.Empty<nint>();
+        }
+
+        var buffer = new nint[maxObjects];
+        fixed (nint* pBuf = buffer)
+        {
+            int count = _hostApi.FindLiveInstances(targetUClass, requirePersistentLevel ? 1 : 0, pBuf, maxObjects);
+            if (count <= 0)
+            {
+                return Array.Empty<nint>();
+            }
+
+            int actual = Math.Min(count, maxObjects);
+            if (actual == buffer.Length)
+            {
+                return buffer;
+            }
+
+            var trimmed = new nint[actual];
+            Array.Copy(buffer, trimmed, actual);
+            return trimmed;
+        }
+    }
+
+    public static bool TryGetArrayElementInfo(
+        nint uobject,
+        string propName,
+        out int elementSize,
+        out nint innerUStruct)
+    {
+        elementSize = 0;
+        innerUStruct = 0;
+        if (!_initialized || _hostApi.GetArrayElementInfo == null || uobject == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        int localElemSize = 0;
+        nint localInnerStruct = 0;
+        int* pSize = &localElemSize;
+        nint* pStruct = &localInnerStruct;
+        int status = (int)LhStatus.NotFound;
+        WithUtf8(propName, pName => status = _hostApi.GetArrayElementInfo(uobject, pName, pSize, pStruct));
+        if (status == (int)LhStatus.Ok)
+        {
+            elementSize = localElemSize;
+            innerUStruct = localInnerStruct;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool TryReadArrayElementRaw(nint uobject, string propName, int index, Span<byte> outBuffer)
+    {
+        if (!_initialized || _hostApi.ReadArrayElementRaw == null || uobject == 0 ||
+            string.IsNullOrWhiteSpace(propName) || index < 0 || outBuffer.IsEmpty)
+        {
+            return false;
+        }
+
+        int status = (int)LhStatus.NotFound;
+        int len = outBuffer.Length;
+        fixed (byte* pOut = outBuffer)
+        {
+            byte* capturedOut = pOut;
+            WithUtf8(propName, pName => status = _hostApi.ReadArrayElementRaw(uobject, pName, index, capturedOut, len));
+        }
+
+        return status == (int)LhStatus.Ok;
+    }
+
+    public static bool WriteObjectStringProperty(nint uobject, string propName, string utf8Value)
+    {
+        if (!_initialized || _hostApi.WriteObjectStringProperty == null || uobject == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        int status = (int)LhStatus.NotFound;
+        WithUtf8(propName, pName =>
+            WithUtf8(utf8Value ?? string.Empty, pVal =>
+                status = _hostApi.WriteObjectStringProperty(uobject, pName, pVal)));
+        return status == (int)LhStatus.Ok;
+    }
+
+    public static bool TryFindDataTableRow(
+        nint udatatable,
+        ulong rowFName,
+        out nint rowDataPtr,
+        out nint rowUStruct)
+    {
+        rowDataPtr = 0;
+        rowUStruct = 0;
+        if (!_initialized || _hostApi.FindDataTableRow == null || udatatable == 0 || rowFName == 0)
+        {
+            return false;
+        }
+
+        nint localData = 0;
+        nint localStruct = 0;
+        int status = _hostApi.FindDataTableRow(udatatable, rowFName, &localData, &localStruct);
+        if (status == (int)LhStatus.Ok && localData != 0)
+        {
+            rowDataPtr = localData;
+            rowUStruct = localStruct;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static LhStatus SetTextInputCapture(
+        bool enabled,
+        Action<LhTextInputEventKind, uint, string?>? callback)
+    {
+        _textInputCallback = enabled ? callback : null;
+        if (!_initialized || _hostApi.SetTextInputCapture == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        delegate* unmanaged[Cdecl]<int, uint, byte*, nint, void> nativeCb = enabled ? &OnNativeTextInput : null;
+        int status = _hostApi.SetTextInputCapture(enabled ? 1 : 0, nativeCb, 0);
+        if (status != (int)LhStatus.Ok && enabled)
+        {
+            _textInputCallback = null;
+        }
+
+        return (LhStatus)status;
+    }
+
+    public static ulong FNameFindOrAdd(string name, bool allowCreate = true)
+    {
+        if (!_initialized || string.IsNullOrWhiteSpace(name))
+        {
+            return 0;
+        }
+
+        if (_hostApi.FNameFindOrAdd != null)
+        {
+            ulong result = 0;
+            WithUtf8(name, pName => result = _hostApi.FNameFindOrAdd(pName, allowCreate ? 1 : 0));
+            return result;
+        }
+
+        return StringToFName(name);
+    }
+
+    public static string? ExportClassMetadataEx(nint uclass, bool includeSuper)
+    {
+        if (!_initialized || uclass == 0)
+        {
+            return null;
+        }
+
+        if (_hostApi.ExportClassMetadataEx != null)
+        {
+            return ReadUtf8Buffer((buf, len) => _hostApi.ExportClassMetadataEx(uclass, includeSuper ? 1 : 0, buf, len), initialSize: 4096);
+        }
+
+        return ExportClassMetadata(uclass);
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -797,7 +1020,46 @@ public static unsafe class NativeHostBridge
     {
         try
         {
-            _keyCallback?.Invoke(virtualKey, keyFlags);
+            var rawCb = _keyCallback;
+            if (rawCb != null)
+            {
+                rawCb(virtualKey, keyFlags);
+                return;
+            }
+
+            var evCb = _keyEventCallback;
+            if (evCb != null)
+            {
+                bool isFocusLost = keyFlags == -1;
+                bool isDown = !isFocusLost && (keyFlags & 1) != 0;
+                var modifiers = LhKeyModifiers.None;
+                if (!isFocusLost)
+                {
+                    if ((keyFlags & 2) != 0) modifiers |= LhKeyModifiers.Control;
+                    if ((keyFlags & 4) != 0) modifiers |= LhKeyModifiers.Shift;
+                    if ((keyFlags & 8) != 0) modifiers |= LhKeyModifiers.Alt;
+                }
+
+                evCb(virtualKey, isDown, modifiers, isFocusLost);
+            }
+        }
+        catch
+        {
+            // Prevent managed exceptions from unwinding into native C++
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeTextInput(int eventKind, uint charOrVk, byte* utf8PayloadPtr, nint userData)
+    {
+        try
+        {
+            var cb = _textInputCallback;
+            if (cb != null)
+            {
+                string? payload = utf8PayloadPtr != null ? Marshal.PtrToStringUTF8((nint)utf8PayloadPtr) : null;
+                cb((LhTextInputEventKind)eventKind, charOrVk, payload);
+            }
         }
         catch
         {
@@ -842,19 +1104,20 @@ public static unsafe class NativeHostBridge
     private static string ReadUtf8Buffer(Utf8FillDelegate filler, int initialSize = 256)
     {
         byte* buf = stackalloc byte[initialSize];
-        int written = filler(buf, initialSize);
-        if (written <= 0)
+        int needed = filler(buf, initialSize);
+        if (needed <= 0)
         {
             return string.Empty;
         }
 
-        // Native writers null-terminate and clamp to buffer_size - 1, so written == initialSize - 1 may be truncated.
-        if (written < initialSize - 1)
+        // Native writers follow snprintf semantics: return full UTF-8 byte length (excluding NUL).
+        // If needed < initialSize, the entire string fit in buf.
+        if (needed < initialSize)
         {
-            return Encoding.UTF8.GetString(buf, written);
+            return Encoding.UTF8.GetString(buf, needed);
         }
 
-        int largerSize = Math.Max(written + 1, initialSize * 4);
+        int largerSize = needed + 1;
         byte[] heap = new byte[largerSize];
         fixed (byte* pHeap = heap)
         {

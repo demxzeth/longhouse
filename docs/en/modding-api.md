@@ -1,6 +1,6 @@
 # Longhouse Modding API Reference
 
-This reference covers the managed APIs exposed by `Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, and `Longhouse.UE5` for **Medieval Dynasty** (UE 4.27 / UE5).
+This reference covers the managed APIs exposed by `Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, `Longhouse.UE5`, and `Longhouse.Game` for **Medieval Dynasty** (UE 4.27 / UE5).
 
 ---
 
@@ -24,7 +24,7 @@ public interface IMod
 - `Logger` (`ILogger`) — `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` (writes to `longhouse_native.log`)
 - `Config` (`IConfigService`) — `Load<T>(fileName = "config.json")` and `Save<T>(config, fileName = "config.json")` inside `ModDirectory`
 - `ModDirectory` / `LonghouseDirectory` (`string`)
-- `Services` (`IServiceProvider`) — resolves `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `IModSettingsService`, and `UFunctionHookRegistry`
+- `Services` (`IServiceProvider`) — resolves `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `ITextInputService`, `IModSettingsService`, `IGameThreadDispatcher`, `UFunctionHookRegistry`, and all 13 `Longhouse.Game` domain services
 
 ### Dependency Resolution & Fault-Tolerant Diagnostics
 `ModDependencyResolver` performs a topological sort over `mod.json` `dependencies` (detecting missing required dependencies and cycles) and uses `loadPriority` as a deterministic tie-breaker.
@@ -94,13 +94,14 @@ if (Context.Services.GetService(typeof(IEventBus)) is IEventBus eventBus)
 }
 ```
 
-Built-in lifecycle events in `Longhouse.Butter` (`GameInitializedEvent` and `GameTickEvent` are wired natively via `Bootstrap` / ~60 Hz native tick; `SeasonChangedEvent`, `DayChangedEvent`, `SaveLoadedEvent`, `SaveSavingEvent`, and `PlayerSpawnedEvent` are event contracts ready for game-specific `UFunction` hooks):
+Built-in lifecycle events in `Longhouse.Butter` are **auto-wired** by `Longhouse.Runtime.GameLifecycleObserver` (0.5 s throttled polling of `BP_TimeManager_C.Time` and `PC_Player_C.PlayerCharacterReference`, explicitly ignoring `P_InitPawn_C`, plus `ProcessEvent` hooks on `GameplayStatics.LoadGameFromSlot` / `SaveGameToSlot`):
 - `GameInitializedEvent(string GameVersion)`
-- `GameTickEvent(float DeltaSeconds)`
+- `GameTickEvent(float DeltaSeconds)` (~60 Hz native Game Thread tick)
 - `SaveLoadedEvent(string SaveSlotName)`
-- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent`)
+- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent` — set `IsCancelled = true` to skip original `SaveGameToSlot`)
 - `SeasonChangedEvent(Season PreviousSeason, Season NewSeason, int Year)`
 - `DayChangedEvent(int NewDay, Season CurrentSeason, int Year)`
+- `HourChangedEvent(int NewHour, int CurrentDay, Season CurrentSeason, int Year)`
 - `PlayerSpawnedEvent(nint PlayerControllerPtr, nint PawnPtr)`
 
 ### `IModPersistenceService`
@@ -117,10 +118,34 @@ localization.RegisterString("en", "greeting", "Welcome, {0}!");
 string text = localization.Get("greeting", playerName);
 ```
 
-### `IHotkeyService`
-Register virtual-key hotkeys with `KeyModifiers` (`None`, `Shift`, `Control`, `Alt`):
+### `IHotkeyService` (Press & Hold / Push-to-Talk)
+Register virtual-key press hotkeys or **press-and-hold** bindings (`RegisterHold`) with `KeyModifiers` (`None`, `Shift`, `Control`, `Alt`). `ReleaseAllHeld()` is automatically triggered on `WM_KILLFOCUS` so held keys never get stuck when Alt-Tabbing:
 ```csharp
 _hotkey = hotkeys.Register("my-mod.toggle", 0x77 /* VK_F8 */, KeyModifiers.Control, () => { /* ... */ });
+
+_ptt = hotkeys.RegisterHold(
+    "my-mod.ptt",
+    0x56 /* 'V' */,
+    KeyModifiers.None,
+    onPressed: () => Logger.Info("Push-to-talk started"),
+    onReleased: () => Logger.Info("Push-to-talk stopped"));
+```
+
+### `ITextInputService` — Exclusive Text Input Capture
+Capture Unicode keyboard input (`WM_CHAR`, Backspace, Enter, Escape, Ctrl+V UTF-8 paste, Up/Down arrows, and `WM_KILLFOCUS`) directly from `WndProc` without leaking keystrokes to the game:
+```csharp
+if (Context.Services.GetService(typeof(ITextInputService)) is ITextInputService textInput)
+{
+    var options = new TextInputCaptureOptions(
+        InitialText: "",
+        MaxLength: 256,
+        AllowPaste: true,
+        EndOnEnter: true,
+        EndOnEscape: true,
+        EndOnFocusLost: true);
+
+    _captureSession = textInput.BeginCapture(options, mySessionHandler); // implements ITextInputSessionHandler
+}
 ```
 
 ### `IGameThreadDispatcher` — Game Thread Marshaling
@@ -215,8 +240,24 @@ obj?.InvokeNoParams("MakeActive");
 obj?.InvokeWithFText("SetNPCText", "Hello, traveler!");
 child?.SetWidgetText("Updated label");
 
-// TArray<UObject*> inspection & dynamic UMG widget creation:
+// TArray<UObject*> & raw struct array inspection, DataTable lookup, FName creation, & dynamic UMG widget creation:
 IReadOnlyList<UObject> children = child?.GetObjectArray("Slots") ?? Array.Empty<UObject>();
+FName rowName = FName.FindOrAdd("Item_Apple", allowCreate: true);
+obj?.WriteStringProperty("SpeakerName", "Racimir");
+
+// Fluent UFunctionCall (auto-sizes ParmsSize via GetFunctionInfo & resolves parameter offsets):
+using (var call = UFunctionCall.Create(targetActor, "K2_GetActorLocation"))
+{
+    if (call.IsValid && call.TryInvoke() && call.TryGetResult(out FVector pos))
+    {
+        Logger.Info($"Actor at ({pos.X}, {pos.Y}, {pos.Z})");
+    }
+}
+
+// Live world queries (skips CDOs and pending-kill objects):
+IReadOnlyList<UObject> npcs = UWorldQuery.FindLiveInstances("BP_NPC_C", persistentLevelOnly: true);
+IReadOnlyList<ActorDistanceResult> nearby = UWorldQuery.FindActorsInRadius(playerObj, radiusCm: 3000f, className: "BP_NPC_C");
+
 UClass? replyCls = UClass.Find("UI_Reply_C");
 if (obj != null && child != null && replyCls != null)
 {
@@ -226,7 +267,7 @@ if (obj != null && child != null && replyCls != null)
         UObject? panelSlot = child.AddChild(newWidget);
     }
 }
-string? classJson = cls?.ExportMetadataJson();
+string? classJson = cls?.ExportMetadataJson(includeSuper: true);
 // Convert a raw 24-byte FText buffer from ProcessEvent params:
 // string? decoded = UObject.FTextToString(ftextBytes);
 ```
@@ -237,5 +278,40 @@ string? classJson = cls?.ExportMetadataJson();
   ```
 - **Vanilla UMG Integration**: Longhouse anchors the **«Моды»** button (`UI_MenuButton_C`) above `UI_SocialPanel` (`SocialMediaButtonsBox` `UCanvasPanelSlot`) in `UI_MainMenu_C`, and opens `UI_OptionsVerticalMenu_C` (left `Main` `VerticalBox` = mods list, right `GameSettingsPanel` `ScrollBox` = `UI_HorizontalOptionButton_Checkbox_C` & `UI_HorizontalOptionButton_Slider_C`).
 - **LLM / AI NPC Dialogue Guide**: See [Building an LLM / AI NPC Dialogue Mod](llm-npc-mod-guide.md) for a complete walkthrough using `IGameThreadDispatcher`, `UObject` helpers, and `UI_Dialogue_C`.
+
+---
+
+## 5. `Longhouse.Game` — Medieval Dynasty Domain Services
+
+`Longhouse.Game` provides 13 null-safe, high-level domain services registered automatically by `Bootstrap` via `LonghouseGameServices.RegisterAll(...)`. All services resolve through `Context.Services.GetService(typeof(IService))` and degrade safely when the native runtime is offline (e.g. in unit tests).
+
+| Service Interface | Key Capabilities |
+|---|---|
+| `IPlayerService` | `GetPlayerCharacter()` (resolves `BP_PlayerCharacter_C`, explicitly ignores `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)`, `AdjustStat(PlayerStatKind, float)`, `PlayerDamaged` event |
+| `IItemCatalogService` | `DT_Items` catalog lookup via `GetAllItems()`, `FindByRowName()`, `FindByNameOrAlias()`, `RegisterAlias()`, `RegisterItem()`, `RefreshFromDataTable()` |
+| `IInventoryService` | `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
+| `ITradeService` | `OpenTradeWindow(merchantActorPtr)`, disposable `SetTemporaryPriceModifier(buyMult, sellMult, merchantActorPtr)`, `GetEffectivePriceModifier()`, `TransactionCompleted` event |
+| `INpcService` | Deterministic `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()`, `GetFromActor()`, `FindByPersistentId()`, `FindNearbyNpcs()`, `SetAffection()`, `SetMood()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, `GiftGivenToNpc` event |
+| `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` |
+| `INpcCombatSupportService` | `FindHostilesInRadius()`, `TryCommandNativeAttack()`, `ApplyCompanionStrike()` (invokes `UGameplayStatics::ApplyDamage` via `UFunctionCall`), `HostileKilledNearby` event |
+| `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()`, `StopActiveEmote()` |
+| `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()`, `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
+| `IDialogueUiService` | `RegisterCustomTopOption()` (returns `IDisposable`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()`, `TriggerVanillaReply()`, `ShowHudToast()` |
+| `IWorldSpeechBubbleService` | `ShowBubbleAboveNpc(npcActorPtr, text, durationSeconds)` |
+| `IWorldEnvironmentService` | `GetDateTime()` (`GameDateTime` with `TimeOfDayLabel`), `GetWeather()` (`WeatherSnapshot`) |
+| `ICrimeService` | `CrimeCommitted` event, `ReportCrime(CrimeEvent)` |
+
+```csharp
+using Longhouse.Game;
+
+if (Context.Services.GetService(typeof(IPlayerService)) is IPlayerService player &&
+    Context.Services.GetService(typeof(IInventoryService)) is IInventoryService inventory &&
+    Context.Services.GetService(typeof(IWorldEnvironmentService)) is IWorldEnvironmentService env)
+{
+    var state = player.GetSnapshot();
+    var dt = env.GetDateTime();
+    Logger.Info($"Day {dt.Day} ({dt.TimeOfDayLabel}) | Coins: {inventory.GetPlayerCoins()} | Health: {state?.Health:F0}");
+}
+```
 
 <!-- TODO - Coop: Co-Op multiplayer networking is planned for a future release. -->

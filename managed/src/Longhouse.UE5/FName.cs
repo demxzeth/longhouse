@@ -10,6 +10,8 @@ public readonly struct FName : IEquatable<FName>
     public uint Number => (uint)(RawValue >> 32);
     public bool IsNone => RawValue == 0;
 
+    public static FName None => default;
+
     public FName(ulong rawValue)
     {
         RawValue = rawValue;
@@ -19,6 +21,9 @@ public readonly struct FName : IEquatable<FName>
     {
         RawValue = NativeHostBridge.StringToFName(name);
     }
+
+    public static FName FindOrAdd(string name, bool allowCreate = true)
+        => new(NativeHostBridge.FNameFindOrAdd(name, allowCreate));
 
     public override string ToString()
         => IsNone ? "None" : NativeHostBridge.FNameToString(RawValue);

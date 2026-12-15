@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 using Longhouse.Patching;
 using Longhouse.UE5;
 using Xunit;
@@ -169,5 +170,98 @@ public class PatchingAndSdkTests
                 Directory.Delete(tempDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public unsafe void UFunctionCall_SetsParamsInvokesAndReadsResults()
+    {
+        // Simulated UFunction param struct layout (56 bytes):
+        //   0x00: int Amount (4B)
+        //   0x08: FName ItemId (8B)
+        //   0x10: UObject* TargetObj (8B)
+        //   0x18: FString Label (16B: wchar_t* Data, int Num, int Max)
+        //   0x28: int ReturnValue (4B)
+        //   0x30: UObject* OutActor (8B)
+        var layout = new Dictionary<string, (int Offset, int Size)>
+        {
+            ["Amount"] = (0x00, 4),
+            ["ItemId"] = (0x08, 8),
+            ["TargetObj"] = (0x10, 8),
+            ["Label"] = (0x18, 16),
+            ["ReturnValue"] = (0x28, 4),
+            ["OutActor"] = (0x30, 8)
+        };
+
+        int observedAmount = 0;
+        ulong observedFName = 0;
+        nint observedObj = 0;
+        string? observedLabel = null;
+
+        bool Resolver(string name, out int offset, out int size)
+        {
+            if (layout.TryGetValue(name, out var info))
+            {
+                offset = info.Offset;
+                size = info.Size;
+                return true;
+            }
+
+            offset = 0;
+            size = 0;
+            return false;
+        }
+
+        void Invoker(nint target, nint fn, nint parmsBuf)
+        {
+            byte* p = (byte*)parmsBuf;
+            observedAmount = *(int*)(p + 0x00);
+            observedFName = *(ulong*)(p + 0x08);
+            observedObj = *(nint*)(p + 0x10);
+
+            nint strPtr = *(nint*)(p + 0x18);
+            int strNum = *(int*)(p + 0x20);
+            observedLabel = strPtr != 0 && strNum > 0 ? Marshal.PtrToStringUni(strPtr, strNum - 1) : null;
+
+            // Write return value & out-object
+            *(int*)(p + 0x28) = observedAmount * 3;
+            *(nint*)(p + 0x30) = (nint)0x12345678;
+        }
+
+        using var call = new UFunctionCall(
+            target: 0x1000,
+            function: 0x2000,
+            parmsSize: 0x38,
+            returnOffset: 0x28,
+            propResolver: Resolver,
+            invoker: Invoker);
+
+        Assert.True(call.IsValid);
+
+        call.Set("Amount", 7)
+            .SetFName("ItemId", new FName(0x1122334455667788UL))
+            .SetObject("TargetObj", new UObject(0x4000))
+            .SetString("Label", "Racimir")
+            .Invoke();
+
+        Assert.True(call.WasInvoked);
+        Assert.Equal(7, observedAmount);
+        Assert.Equal(0x1122334455667788UL, observedFName);
+        Assert.Equal((nint)0x4000, observedObj);
+        Assert.Equal("Racimir", observedLabel);
+        Assert.Equal(21, call.GetResult<int>());
+
+        var outActor = call.GetObjectResult("OutActor");
+        Assert.NotNull(outActor);
+        Assert.Equal((nint)0x12345678, outActor!.Address);
+    }
+
+    [Fact]
+    public void UFunctionCall_InvalidTargetOrFunction_IsSafeNoOp()
+    {
+        using var call = UFunctionCall.Create(null, "MissingFn");
+        Assert.False(call.IsValid);
+        Assert.False(call.Set("X", 1).TryInvoke());
+        Assert.Equal(0, call.GetResult<int>());
+        Assert.Null(call.GetObjectResult());
     }
 }

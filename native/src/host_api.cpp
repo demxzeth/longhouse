@@ -169,8 +169,9 @@ bool seh_read_fstring_wide(const void* field_ptr, wchar_t* out_wbuf, int32_t cap
 }
 
 int32_t copy_string_to_buffer(const std::string& src, char* buffer, int32_t buffer_size) {
+    const int32_t full_len = static_cast<int32_t>(src.size());
     if (!buffer || buffer_size <= 0) {
-        return LH_ERR_INVALID_ARG;
+        return full_len;
     }
     const int32_t max_copy = buffer_size - 1;
     const int32_t to_copy = static_cast<int32_t>(std::min<size_t>(src.size(), static_cast<size_t>(max_copy)));
@@ -178,7 +179,199 @@ int32_t copy_string_to_buffer(const std::string& src, char* buffer, int32_t buff
         std::memcpy(buffer, src.data(), static_cast<size_t>(to_copy));
     }
     buffer[to_copy] = '\0';
-    return to_copy;
+    return full_len;
+}
+
+bool seh_read_ufunction_info(
+    const UFunction* fn,
+    int32_t* out_parms_size,
+    int32_t* out_num_parms,
+    uint32_t* out_function_flags,
+    int32_t* out_return_offset) {
+    if (!is_valid_user_ptr(fn)) {
+        return false;
+    }
+    __try {
+        if (out_parms_size) *out_parms_size = static_cast<int32_t>(fn->ParmsSize);
+        if (out_num_parms) *out_num_parms = static_cast<int32_t>(fn->NumParms);
+        if (out_function_flags) *out_function_flags = fn->FunctionFlags;
+        if (out_return_offset) *out_return_offset = static_cast<int32_t>(fn->ReturnValueOffset);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_get_field_class_name(const FField* field, char* out_buf, size_t out_cap) {
+    if (!is_valid_user_ptr(field) || !out_buf || out_cap == 0) {
+        return false;
+    }
+    FName cls_name{};
+    bool ok = false;
+    __try {
+        const auto* fcls = static_cast<const FFieldClass*>(field->ClassPrivate);
+        if (is_valid_user_ptr(fcls)) {
+            cls_name = fcls->Name;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (!ok) {
+        out_buf[0] = '\0';
+        return false;
+    }
+    return seh_read_fname_entry(UE5Context::instance().gnames(), cls_name, out_buf, out_cap);
+}
+
+bool seh_read_bool_property_meta(
+    const FProperty* prop,
+    uint8_t* out_field_size,
+    uint8_t* out_byte_offset,
+    uint8_t* out_byte_mask,
+    uint8_t* out_field_mask) {
+    if (!is_valid_user_ptr(prop)) {
+        return false;
+    }
+    __try {
+        const auto* bp = static_cast<const FBoolProperty*>(prop);
+        if (out_field_size) *out_field_size = bp->FieldSize;
+        if (out_byte_offset) *out_byte_offset = bp->ByteOffset;
+        if (out_byte_mask) *out_byte_mask = bp->ByteMask;
+        if (out_field_mask) *out_field_mask = bp->FieldMask;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_array_inner(
+    const FProperty* prop,
+    FProperty** out_inner,
+    int32_t* out_elem_size,
+    UStruct** out_inner_struct) {
+    if (!is_valid_user_ptr(prop)) {
+        return false;
+    }
+    FProperty* inner = nullptr;
+    int32_t elem_size = 0;
+    __try {
+        inner = static_cast<const FArrayProperty*>(prop)->Inner;
+        if (!is_valid_user_ptr(inner)) {
+            return false;
+        }
+        elem_size = inner->ElementSize;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    UStruct* inner_struct = nullptr;
+    char inner_type[128]{};
+    if (seh_get_field_class_name(inner, inner_type, sizeof(inner_type)) &&
+        std::strcmp(inner_type, "StructProperty") == 0) {
+        __try {
+            UStruct* st = static_cast<const FStructProperty*>(inner)->Struct;
+            if (is_valid_user_ptr(st)) {
+                inner_struct = st;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            inner_struct = nullptr;
+        }
+    }
+
+    if (out_inner) *out_inner = inner;
+    if (out_elem_size) *out_elem_size = elem_size;
+    if (out_inner_struct) *out_inner_struct = inner_struct;
+    return true;
+}
+
+bool seh_read_super_struct(const UStruct* s, UStruct** out_super) {
+    if (!is_valid_user_ptr(s) || !out_super) {
+        return false;
+    }
+    __try {
+        *out_super = s->SuperStruct;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_super = nullptr;
+        return false;
+    }
+}
+
+bool seh_read_uobject_fast(
+    const UObject* obj,
+    int32_t expected_idx,
+    int32_t* out_flags,
+    UClass** out_cls,
+    UObject** out_outer) {
+    if (!is_valid_user_ptr(obj)) {
+        return false;
+    }
+    __try {
+        void** vt = obj->VTable;
+        UClass* cls = obj->ClassPrivate;
+        int32_t idx = obj->InternalIndex;
+        if (!is_valid_user_ptr(vt) || !is_valid_user_ptr(cls)) {
+            return false;
+        }
+        if (expected_idx >= 0 && idx != expected_idx) {
+            return false;
+        }
+        if (out_flags) *out_flags = obj->ObjectFlags;
+        if (out_cls) *out_cls = cls;
+        if (out_outer) *out_outer = obj->OuterPrivate;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_struct_lists(const UStruct* s, FField** out_props, UField** out_children, UStruct** out_super) {
+    if (!is_valid_user_ptr(s)) {
+        return false;
+    }
+    __try {
+        if (out_props) *out_props = s->ChildProperties;
+        if (out_children) *out_children = s->Children;
+        if (out_super) *out_super = s->SuperStruct;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_fproperty_basic(
+    const FField* f,
+    FName* out_name,
+    int32_t* out_offset,
+    int32_t* out_size,
+    FField** out_next) {
+    if (!is_valid_user_ptr(f)) {
+        return false;
+    }
+    __try {
+        const auto* fp = static_cast<const FProperty*>(f);
+        if (out_name) *out_name = fp->NamePrivate;
+        if (out_offset) *out_offset = fp->Offset_Internal;
+        if (out_size) *out_size = fp->ElementSize;
+        if (out_next) *out_next = fp->Next;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_ufield_next(const UField* f, UField** out_next) {
+    if (!is_valid_user_ptr(f) || !out_next) {
+        return false;
+    }
+    __try {
+        *out_next = f->Next;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_next = nullptr;
+        return false;
+    }
 }
 
 void api_log(int32_t level, const char* category, const char* message) {
@@ -350,6 +543,14 @@ void api_process_event(void* uobject, void* ufunction, void* params) {
     if (!seh_is_live_uobject(obj) || !seh_is_live_uobject(fn)) {
         return;
     }
+    if (!params) {
+        int32_t parms_size = 0;
+        if (seh_read_ufunction_info(fn, &parms_size, nullptr, nullptr, nullptr) && parms_size > 0) {
+            std::vector<uint8_t> zero_params(static_cast<size_t>(parms_size), 0);
+            UE5Context::instance().invoke_process_event(obj, fn, zero_params.data());
+            return;
+        }
+    }
     UE5Context::instance().invoke_process_event(obj, fn, params);
 }
 
@@ -498,7 +699,32 @@ int32_t api_read_object_property(
     if (!prop) {
         return LH_ERR_NOT_FOUND;
     }
-    if (prop->Offset_Internal < 0 || prop->ElementSize <= 0 || buffer_size < prop->ElementSize) {
+    if (prop->Offset_Internal < 0 || prop->ElementSize <= 0) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    char field_type[128]{};
+    if (seh_get_field_class_name(prop, field_type, sizeof(field_type)) &&
+        std::strcmp(field_type, "BoolProperty") == 0) {
+        uint8_t field_size = 0;
+        uint8_t byte_offset = 0;
+        uint8_t byte_mask = 0;
+        uint8_t field_mask = 0;
+        if (seh_read_bool_property_meta(prop, &field_size, &byte_offset, &byte_mask, &field_mask) &&
+            field_size > 0 && byte_mask != 0 && byte_offset < field_size) {
+            uint8_t raw_byte = 0;
+            const uint8_t* target = reinterpret_cast<const uint8_t*>(obj) + prop->Offset_Internal + byte_offset;
+            if (!seh_read_bytes(target, &raw_byte, 1)) {
+                return LH_ERR_INVALID_ARG;
+            }
+            const size_t clear_len = static_cast<size_t>((std::min)(buffer_size, prop->ElementSize));
+            std::memset(out_buffer, 0, clear_len);
+            static_cast<uint8_t*>(out_buffer)[0] = (raw_byte & byte_mask) != 0 ? 1u : 0u;
+            return LH_OK;
+        }
+    }
+
+    if (buffer_size < prop->ElementSize) {
         return LH_ERR_INVALID_ARG;
     }
     if (!seh_read_bytes(
@@ -523,7 +749,46 @@ int32_t api_write_object_property(
     if (!prop) {
         return LH_ERR_NOT_FOUND;
     }
-    if (prop->Offset_Internal < 0 || prop->ElementSize <= 0 || buffer_size < prop->ElementSize) {
+    if (prop->Offset_Internal < 0 || prop->ElementSize <= 0) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    char field_type[128]{};
+    if (seh_get_field_class_name(prop, field_type, sizeof(field_type)) &&
+        std::strcmp(field_type, "BoolProperty") == 0) {
+        uint8_t field_size = 0;
+        uint8_t byte_offset = 0;
+        uint8_t byte_mask = 0;
+        uint8_t field_mask = 0;
+        if (seh_read_bool_property_meta(prop, &field_size, &byte_offset, &byte_mask, &field_mask) &&
+            field_size > 0 && byte_mask != 0 && byte_offset < field_size) {
+            const size_t check_len = static_cast<size_t>((std::min)(buffer_size, prop->ElementSize));
+            const auto* in_bytes = static_cast<const uint8_t*>(in_buffer);
+            bool set_true = false;
+            for (size_t i = 0; i < check_len; ++i) {
+                if (in_bytes[i] != 0) {
+                    set_true = true;
+                    break;
+                }
+            }
+            uint8_t* target = reinterpret_cast<uint8_t*>(obj) + prop->Offset_Internal + byte_offset;
+            uint8_t cur_byte = 0;
+            if (!seh_read_bytes(target, &cur_byte, 1)) {
+                return LH_ERR_INVALID_ARG;
+            }
+            if (set_true) {
+                cur_byte = static_cast<uint8_t>(cur_byte | byte_mask);
+            } else {
+                cur_byte = static_cast<uint8_t>(cur_byte & static_cast<uint8_t>(~byte_mask));
+            }
+            if (!seh_write_bytes(target, &cur_byte, 1)) {
+                return LH_ERR_INVALID_ARG;
+            }
+            return LH_OK;
+        }
+    }
+
+    if (buffer_size < prop->ElementSize) {
         return LH_ERR_INVALID_ARG;
     }
     if (!seh_write_bytes(
@@ -688,11 +953,10 @@ int32_t api_register_mod_dropdown_setting(
 }
 
 int32_t wide_to_utf8_buf(const wchar_t* wstr, int32_t wchars_with_null, char* out_utf8, int32_t buffer_size) {
-    if (!out_utf8 || buffer_size <= 0) {
-        return LH_ERR_INVALID_ARG;
-    }
     if (!wstr || wchars_with_null <= 0) {
-        out_utf8[0] = '\0';
+        if (out_utf8 && buffer_size > 0) {
+            out_utf8[0] = '\0';
+        }
         return 0;
     }
     int32_t char_len = wchars_with_null;
@@ -700,24 +964,31 @@ int32_t wide_to_utf8_buf(const wchar_t* wstr, int32_t wchars_with_null, char* ou
         --char_len;
     }
     if (char_len <= 0) {
-        out_utf8[0] = '\0';
+        if (out_utf8 && buffer_size > 0) {
+            out_utf8[0] = '\0';
+        }
         return 0;
     }
     int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, char_len, nullptr, 0, nullptr, nullptr);
     if (needed <= 0) {
-        out_utf8[0] = '\0';
+        if (out_utf8 && buffer_size > 0) {
+            out_utf8[0] = '\0';
+        }
         return 0;
+    }
+    if (!out_utf8 || buffer_size <= 0) {
+        return needed;
     }
     if (needed >= buffer_size) {
         int written = WideCharToMultiByte(CP_UTF8, 0, wstr, char_len, out_utf8, buffer_size - 1, nullptr, nullptr);
         int32_t safe_len = (written > 0) ? written : 0;
         out_utf8[safe_len] = '\0';
-        return safe_len;
+        return needed;
     }
     int written = WideCharToMultiByte(CP_UTF8, 0, wstr, char_len, out_utf8, buffer_size, nullptr, nullptr);
     int32_t safe_len = (written > 0) ? written : 0;
     out_utf8[safe_len] = '\0';
-    return safe_len;
+    return needed;
 }
 
 UObject* get_kismet_text_library_cdo() {
@@ -737,7 +1008,7 @@ UObject* get_kismet_text_library_cdo() {
 }
 
 int32_t api_ftext_to_string(const void* ftext_ptr, char* out_utf8, int32_t buffer_size) {
-    if (!ftext_ptr || !out_utf8 || buffer_size <= 0) {
+    if (!ftext_ptr) {
         return LH_ERR_INVALID_ARG;
     }
     auto& ue = UE5Context::instance();
@@ -775,7 +1046,7 @@ int32_t api_ftext_to_string(const void* ftext_ptr, char* out_utf8, int32_t buffe
 
 int32_t api_get_widget_text(void* widget, char* out_utf8, int32_t buffer_size) {
     auto* uobj = static_cast<UObject*>(widget);
-    if (!seh_is_live_uobject(uobj) || !out_utf8 || buffer_size <= 0) {
+    if (!seh_is_live_uobject(uobj)) {
         return LH_ERR_INVALID_ARG;
     }
     auto& ue = UE5Context::instance();
@@ -799,7 +1070,7 @@ int32_t api_read_object_string_property(
     char* out_utf8,
     int32_t buffer_size) {
     auto* obj = static_cast<const UObject*>(uobject);
-    if (!seh_is_live_uobject(obj) || !prop_name || !*prop_name || !out_utf8 || buffer_size <= 0) {
+    if (!seh_is_live_uobject(obj) || !prop_name || !*prop_name) {
         return LH_ERR_INVALID_ARG;
     }
     FProperty* prop = UE5Context::instance().find_property(obj->ClassPrivate, prop_name);
@@ -984,7 +1255,7 @@ std::string json_escape(const std::string& s) {
 }
 
 int32_t api_export_class_metadata(void* uclass, char* out_json, int32_t buffer_size) {
-    if (!seh_is_live_uobject(static_cast<const UObject*>(uclass)) || !out_json || buffer_size <= 0) {
+    if (!seh_is_live_uobject(static_cast<const UObject*>(uclass))) {
         return LH_ERR_INVALID_ARG;
     }
     auto& ue = UE5Context::instance();
@@ -1029,6 +1300,612 @@ int32_t api_register_tick_callback(LhTickCallback callback, void* user_data) {
 
 int32_t api_register_key_callback(LhKeyCallback callback, void* user_data) {
     return HookManager::instance().register_key_callback(callback, user_data);
+}
+
+int32_t api_get_function_info(
+    void* ufunction,
+    int32_t* out_parms_size,
+    int32_t* out_num_parms,
+    uint32_t* out_function_flags,
+    int32_t* out_return_offset) {
+    auto* fn = static_cast<const UFunction*>(ufunction);
+    if (!seh_is_live_uobject(fn)) {
+        return LH_ERR_INVALID_ARG;
+    }
+    if (!seh_read_ufunction_info(fn, out_parms_size, out_num_parms, out_function_flags, out_return_offset)) {
+        return LH_ERR_INVALID_ARG;
+    }
+    return LH_OK;
+}
+
+int32_t api_find_live_instances(
+    void* target_uclass,
+    int32_t require_persistent_level,
+    void** out_objects,
+    int32_t max_objects) {
+    auto* target_cls = static_cast<const UStruct*>(target_uclass);
+    if (!seh_is_live_uobject(target_cls)) {
+        return LH_ERR_INVALID_ARG;
+    }
+    if (max_objects < 0 || (max_objects > 0 && !out_objects)) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    auto& ue = UE5Context::instance();
+    FUObjectArray* gobj = ue.gobjects();
+    if (!gobj) {
+        return 0;
+    }
+
+    constexpr int32_t kRfClassDefaultObject = 0x10;
+    constexpr int32_t kRfArchetypeObject = 0x20;
+    constexpr int32_t kSkipFlags = kRfClassDefaultObject | kRfArchetypeObject;
+
+    uint32_t persistent_comp_idx = 0;
+    bool have_persistent_fname = false;
+    if (require_persistent_level != 0) {
+        const uint64_t raw = ue.string_to_fname("PersistentLevel");
+        if (raw != 0) {
+            persistent_comp_idx = FName::from_raw(raw).ComparisonIndex;
+            have_persistent_fname = true;
+        }
+    }
+
+    const int32_t count = ue.get_object_count();
+    int32_t found = 0;
+
+    for (int32_t i = 0; i < count; ++i) {
+        UObject* obj = ue.get_object_by_index(i);
+        if (!obj) {
+            continue;
+        }
+
+        int32_t flags = 0;
+        UClass* cls = nullptr;
+        UObject* outer = nullptr;
+        if (!seh_read_uobject_fast(obj, i, &flags, &cls, &outer)) {
+            continue;
+        }
+        if ((flags & kSkipFlags) != 0) {
+            continue;
+        }
+
+        // IsA(target_cls) via SuperStruct walk
+        bool is_a = false;
+        const UStruct* cur_cls = cls;
+        for (int depth = 0; depth < 32 && is_valid_user_ptr(cur_cls); ++depth) {
+            if (cur_cls == target_cls) {
+                is_a = true;
+                break;
+            }
+            UStruct* super = nullptr;
+            if (!seh_read_super_struct(cur_cls, &super)) {
+                break;
+            }
+            cur_cls = super;
+        }
+        if (!is_a) {
+            continue;
+        }
+
+        if (require_persistent_level != 0) {
+            bool in_persistent = false;
+            const UObject* cur_outer = outer;
+            for (int depth = 0; depth < 16 && is_valid_user_ptr(cur_outer); ++depth) {
+                FName o_name{};
+                UObject* next_outer = nullptr;
+                if (!seh_read_uobject_basic(cur_outer, &o_name, nullptr, &next_outer)) {
+                    break;
+                }
+                if (have_persistent_fname) {
+                    if (o_name.ComparisonIndex == persistent_comp_idx && o_name.Number == 0) {
+                        in_persistent = true;
+                        break;
+                    }
+                } else {
+                    char o_buf[128]{};
+                    if (seh_read_fname_entry(ue.gnames(), o_name, o_buf, sizeof(o_buf)) &&
+                        std::strcmp(o_buf, "PersistentLevel") == 0) {
+                        in_persistent = true;
+                        break;
+                    }
+                }
+                cur_outer = next_outer;
+            }
+            if (!in_persistent) {
+                continue;
+            }
+        }
+
+        if (out_objects && max_objects > 0) {
+            out_objects[found++] = obj;
+            if (found >= max_objects) {
+                break;
+            }
+        } else {
+            ++found;
+        }
+    }
+
+    return found;
+}
+
+int32_t api_get_array_element_info(
+    void* uobject,
+    const char* prop_name,
+    int32_t* out_element_size,
+    void** out_inner_ustruct) {
+    auto* obj = static_cast<const UObject*>(uobject);
+    if (!seh_is_live_uobject(obj) || !prop_name || !*prop_name) {
+        return LH_ERR_INVALID_ARG;
+    }
+    FProperty* prop = UE5Context::instance().find_property(obj->ClassPrivate, prop_name);
+    if (!prop) {
+        return LH_ERR_NOT_FOUND;
+    }
+    FProperty* inner = nullptr;
+    int32_t elem_size = 0;
+    UStruct* inner_struct = nullptr;
+    if (!seh_read_array_inner(prop, &inner, &elem_size, &inner_struct) || !inner || elem_size <= 0) {
+        return LH_ERR_NOT_FOUND;
+    }
+    if (out_element_size) {
+        *out_element_size = elem_size;
+    }
+    if (out_inner_ustruct) {
+        *out_inner_ustruct = inner_struct;
+    }
+    return LH_OK;
+}
+
+int32_t api_read_array_element_raw(
+    void* uobject,
+    const char* prop_name,
+    int32_t index,
+    void* out_buffer,
+    int32_t buffer_size) {
+    auto* obj = static_cast<const UObject*>(uobject);
+    if (!seh_is_live_uobject(obj) || !prop_name || !*prop_name || index < 0 || !out_buffer || buffer_size <= 0) {
+        return LH_ERR_INVALID_ARG;
+    }
+    FProperty* prop = UE5Context::instance().find_property(obj->ClassPrivate, prop_name);
+    if (!prop || prop->Offset_Internal < 0) {
+        return LH_ERR_NOT_FOUND;
+    }
+
+    int32_t elem_size = 0;
+    if (!seh_read_array_inner(prop, nullptr, &elem_size, nullptr) || elem_size <= 0) {
+        elem_size = buffer_size;
+    }
+    if (buffer_size < elem_size) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    UeTArrayRaw arr{};
+    if (!seh_read_bytes(reinterpret_cast<const uint8_t*>(obj) + prop->Offset_Internal, &arr, sizeof(arr))) {
+        return LH_ERR_INVALID_ARG;
+    }
+    if (!is_valid_user_ptr(arr.Data) || index >= arr.Num) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    const uint8_t* elem_ptr = arr.Data + static_cast<size_t>(index) * static_cast<size_t>(elem_size);
+    if (!seh_read_bytes(elem_ptr, out_buffer, static_cast<size_t>(elem_size))) {
+        return LH_ERR_INVALID_ARG;
+    }
+    return LH_OK;
+}
+
+int32_t api_write_object_string_property(
+    void* uobject,
+    const char* prop_name,
+    const char* utf8_value) {
+    auto* obj = static_cast<UObject*>(uobject);
+    if (!seh_is_live_uobject(obj) || !prop_name || !*prop_name || !utf8_value) {
+        return LH_ERR_INVALID_ARG;
+    }
+    auto& ue = UE5Context::instance();
+    FProperty* prop = ue.find_property(obj->ClassPrivate, prop_name);
+    if (!prop || prop->Offset_Internal < 0) {
+        return LH_ERR_NOT_FOUND;
+    }
+
+    char field_type[128]{};
+    const bool have_type = seh_get_field_class_name(prop, field_type, sizeof(field_type));
+    const bool is_ftext = (have_type && std::strcmp(field_type, "TextProperty") == 0) ||
+                          (!have_type && prop->ElementSize == 24);
+    const bool is_fstring = (have_type && std::strcmp(field_type, "StrProperty") == 0) ||
+                            (!have_type && prop->ElementSize == 16);
+
+    uint8_t* field_ptr = reinterpret_cast<uint8_t*>(obj) + prop->Offset_Internal;
+
+    if (is_ftext && prop->ElementSize > 0) {
+        std::vector<uint8_t> ftext_buf(static_cast<size_t>(prop->ElementSize), 0);
+        const int32_t rc = api_string_to_ftext(utf8_value, ftext_buf.data(), prop->ElementSize);
+        if (rc != LH_OK) {
+            return rc;
+        }
+        if (!seh_write_bytes(field_ptr, ftext_buf.data(), ftext_buf.size())) {
+            return LH_ERR_INVALID_ARG;
+        }
+        return LH_OK;
+    }
+
+    if (is_fstring) {
+        struct UeFStringMut {
+            wchar_t* Data;
+            int32_t Num;
+            int32_t Max;
+        };
+
+        std::wstring wide;
+        const int utf8_len = static_cast<int>(std::strlen(utf8_value));
+        if (utf8_len > 0) {
+            const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8_value, utf8_len, nullptr, 0);
+            if (needed > 0) {
+                wide.resize(static_cast<size_t>(needed));
+                MultiByteToWideChar(CP_UTF8, 0, utf8_value, utf8_len, wide.data(), needed);
+            }
+        }
+        const int32_t new_num = wide.empty() ? 0 : static_cast<int32_t>(wide.size()) + 1;
+
+        UeFStringMut existing{};
+        if (!seh_read_bytes(field_ptr, &existing, sizeof(existing))) {
+            return LH_ERR_INVALID_ARG;
+        }
+
+        // Fast & leak-free path: existing UE buffer is large enough to overwrite in-place
+        if (new_num == 0) {
+            if (is_valid_user_ptr_2byte(existing.Data) && existing.Max > 0) {
+                wchar_t nul = L'\0';
+                seh_write_bytes(existing.Data, &nul, sizeof(nul));
+            }
+            existing.Num = 0;
+            return seh_write_bytes(field_ptr, &existing, sizeof(existing)) ? LH_OK : LH_ERR_INVALID_ARG;
+        }
+
+        if (is_valid_user_ptr_2byte(existing.Data) && existing.Max >= new_num) {
+            if (!seh_write_bytes(existing.Data, wide.c_str(), static_cast<size_t>(new_num) * sizeof(wchar_t))) {
+                return LH_ERR_INVALID_ARG;
+            }
+            existing.Num = new_num;
+            return seh_write_bytes(field_ptr, &existing, sizeof(existing)) ? LH_OK : LH_ERR_INVALID_ARG;
+        }
+
+        // Allocate a UE-owned FString via Conv_StringToText -> Conv_TextToString
+        UClass* ktl_cls = ue.find_class("KismetTextLibrary");
+        UObject* ktl_cdo = get_kismet_text_library_cdo();
+        UFunction* fn_t2s = ktl_cls ? ue.find_function(ktl_cls, "Conv_TextToString") : nullptr;
+        if (!ktl_cdo || !fn_t2s || fn_t2s->ParmsSize == 0) {
+            return LH_ERR_NOT_FOUND;
+        }
+        FProperty* prop_in = ue.find_property(fn_t2s, "InText");
+        if (!prop_in) prop_in = ue.find_property(fn_t2s, "inText");
+        if (!prop_in && fn_t2s->ChildProperties) prop_in = static_cast<FProperty*>(fn_t2s->ChildProperties);
+        FProperty* prop_ret = ue.find_property(fn_t2s, "ReturnValue");
+        if (!prop_in || !prop_ret || prop_in->Offset_Internal < 0 || prop_in->ElementSize <= 0 || prop_ret->Offset_Internal < 0) {
+            return LH_ERR_NOT_FOUND;
+        }
+
+        std::vector<uint8_t> ftext_buf(static_cast<size_t>(prop_in->ElementSize), 0);
+        const int32_t rc = api_string_to_ftext(utf8_value, ftext_buf.data(), prop_in->ElementSize);
+        if (rc != LH_OK) {
+            return rc;
+        }
+
+        std::vector<uint8_t> params(fn_t2s->ParmsSize, 0);
+        std::memcpy(params.data() + prop_in->Offset_Internal, ftext_buf.data(), ftext_buf.size());
+        ue.invoke_process_event(ktl_cdo, fn_t2s, params.data());
+
+        UeFStringMut new_fstr{};
+        std::memcpy(&new_fstr, params.data() + prop_ret->Offset_Internal, sizeof(new_fstr));
+        if (!seh_write_bytes(field_ptr, &new_fstr, sizeof(new_fstr))) {
+            return LH_ERR_INVALID_ARG;
+        }
+        return LH_OK;
+    }
+
+    return LH_ERR_INVALID_ARG;
+}
+
+bool seh_find_datatable_row_impl(
+    const void* udatatable,
+    uint64_t row_fname,
+    void** out_row_data_ptr,
+    void** out_row_ustruct) {
+    struct UeTBitArray {
+        uint32_t InlineData[4];
+        uint32_t* SecondaryData;
+        int32_t NumBits;
+        int32_t MaxBits;
+    };
+    struct UeTSparseArrayHeader {
+        uint8_t* Data;
+        int32_t Num;
+        int32_t Max;
+        UeTBitArray AllocationFlags;
+    };
+    struct UeRowSetElement {
+        FName Key;
+        uint8_t* Value;
+        int32_t HashNextId;
+        int32_t HashIndex;
+    };
+    static_assert(sizeof(UeRowSetElement) == 24, "TSetElement<TPair<FName, uint8*>> must be 24 bytes");
+
+    const auto* base = static_cast<const uint8_t*>(udatatable);
+    __try {
+        void* row_struct = nullptr;
+        std::memcpy(&row_struct, base + 0x28, sizeof(row_struct));
+
+        UeTSparseArrayHeader sparse{};
+        std::memcpy(&sparse, base + 0x30, sizeof(sparse));
+
+        if (!is_valid_user_ptr(sparse.Data) || sparse.Num <= 0 || sparse.Num > 1000000) {
+            return false;
+        }
+
+        const uint32_t* flag_words = sparse.AllocationFlags.SecondaryData
+            ? sparse.AllocationFlags.SecondaryData
+            : sparse.AllocationFlags.InlineData;
+        if (sparse.AllocationFlags.SecondaryData && !is_valid_user_ptr(flag_words)) {
+            return false;
+        }
+
+        const int32_t limit = (std::min)(sparse.Num, sparse.AllocationFlags.NumBits);
+        for (int32_t i = 0; i < limit; ++i) {
+            const uint32_t word = flag_words[i >> 5];
+            if ((word & (1u << (i & 31))) == 0) {
+                continue;
+            }
+            UeRowSetElement elem{};
+            std::memcpy(&elem, sparse.Data + static_cast<size_t>(i) * sizeof(UeRowSetElement), sizeof(elem));
+            if (elem.Key.to_raw() == row_fname && is_valid_user_ptr(elem.Value)) {
+                *out_row_data_ptr = elem.Value;
+                if (out_row_ustruct) {
+                    *out_row_ustruct = row_struct;
+                }
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int32_t api_find_datatable_row(
+    void* udatatable,
+    uint64_t row_fname,
+    void** out_row_data_ptr,
+    void** out_row_ustruct) {
+    if (!seh_is_live_uobject(static_cast<const UObject*>(udatatable)) || !out_row_data_ptr) {
+        return LH_ERR_INVALID_ARG;
+    }
+    *out_row_data_ptr = nullptr;
+    if (out_row_ustruct) {
+        *out_row_ustruct = nullptr;
+    }
+    if (!seh_find_datatable_row_impl(udatatable, row_fname, out_row_data_ptr, out_row_ustruct)) {
+        return LH_ERR_NOT_FOUND;
+    }
+    return LH_OK;
+}
+
+int32_t api_set_text_input_capture(
+    int32_t enabled,
+    LhTextInputCallback callback,
+    void* user_data) {
+    return HookManager::instance().set_text_input_capture(enabled != 0, callback, user_data);
+}
+
+uint64_t api_fname_find_or_add(const char* utf8_name, int32_t allow_create) {
+    if (!utf8_name || !*utf8_name) {
+        return 0;
+    }
+    auto& ue = UE5Context::instance();
+    const uint64_t existing = ue.string_to_fname(utf8_name);
+    if (existing != 0 || allow_create == 0) {
+        return existing;
+    }
+
+    UClass* ksl_cls = ue.find_class("KismetStringLibrary");
+    if (!ksl_cls) {
+        return 0;
+    }
+    static UObject* s_ksl_cdo = nullptr;
+    if (!s_ksl_cdo) {
+        const int32_t count = ue.get_object_count();
+        for (int32_t i = 0; i < count; ++i) {
+            UObject* obj = ue.get_object_by_index(i);
+            if (obj && ue.get_object_name(obj) == "Default__KismetStringLibrary") {
+                s_ksl_cdo = obj;
+                break;
+            }
+        }
+    }
+    UFunction* fn_conv = ue.find_function(ksl_cls, "Conv_StringToName");
+    if (!s_ksl_cdo || !fn_conv || fn_conv->ParmsSize == 0) {
+        return 0;
+    }
+    FProperty* prop_in = ue.find_property(fn_conv, "InString");
+    if (!prop_in) prop_in = ue.find_property(fn_conv, "inString");
+    if (!prop_in && fn_conv->ChildProperties) prop_in = static_cast<FProperty*>(fn_conv->ChildProperties);
+    FProperty* prop_ret = ue.find_property(fn_conv, "ReturnValue");
+    if (!prop_in || !prop_ret || prop_in->Offset_Internal < 0 || prop_ret->Offset_Internal < 0) {
+        return 0;
+    }
+
+    std::wstring wide;
+    const int utf8_len = static_cast<int>(std::strlen(utf8_name));
+    if (utf8_len > 0) {
+        const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8_name, utf8_len, nullptr, 0);
+        if (needed > 0) {
+            wide.resize(static_cast<size_t>(needed));
+            MultiByteToWideChar(CP_UTF8, 0, utf8_name, utf8_len, wide.data(), needed);
+        }
+    }
+
+    struct UeFString {
+        const wchar_t* Data;
+        int32_t Num;
+        int32_t Max;
+    };
+    std::vector<uint8_t> params(fn_conv->ParmsSize, 0);
+    const wchar_t* wptr = wide.empty() ? L"" : wide.c_str();
+    const int32_t wnum = static_cast<int32_t>(wide.size()) + 1;
+    UeFString fstr{wptr, wnum, wnum};
+    if (static_cast<size_t>(prop_in->Offset_Internal) + sizeof(fstr) > params.size() ||
+        static_cast<size_t>(prop_ret->Offset_Internal) + sizeof(FName) > params.size()) {
+        return 0;
+    }
+    std::memcpy(params.data() + prop_in->Offset_Internal, &fstr, sizeof(fstr));
+    ue.invoke_process_event(s_ksl_cdo, fn_conv, params.data());
+
+    FName result{};
+    std::memcpy(&result, params.data() + prop_ret->Offset_Internal, sizeof(result));
+    return result.to_raw();
+}
+
+int32_t api_export_class_metadata_ex(
+    void* uclass,
+    int32_t include_super,
+    char* out_json,
+    int32_t buffer_size) {
+    auto* root_cls = static_cast<UStruct*>(uclass);
+    if (!seh_is_live_uobject(root_cls)) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    auto& ue = UE5Context::instance();
+    char name_buf[256]{};
+    auto safe_obj_name = [&](const UObject* o) -> std::string {
+        FName fn{};
+        if (!seh_read_uobject_basic(o, &fn, nullptr, nullptr)) return {};
+        if (!seh_read_fname_entry(ue.gnames(), fn, name_buf, sizeof(name_buf))) return {};
+        return std::string(name_buf);
+    };
+
+    std::string cls_name = safe_obj_name(root_cls);
+    UStruct* first_super = nullptr;
+    seh_read_super_struct(root_cls, &first_super);
+    std::string super_name = first_super ? safe_obj_name(first_super) : "";
+
+    // Build SuperStruct chain
+    std::vector<UStruct*> chain;
+    chain.push_back(root_cls);
+    std::vector<std::string> super_names;
+    {
+        UStruct* cur = first_super;
+        for (int depth = 0; depth < 32 && seh_is_live_uobject(cur); ++depth) {
+            super_names.push_back(safe_obj_name(cur));
+            if (include_super != 0) {
+                chain.push_back(cur);
+            }
+            UStruct* next_super = nullptr;
+            if (!seh_read_super_struct(cur, &next_super)) break;
+            cur = next_super;
+        }
+    }
+
+    std::ostringstream oss;
+    oss << "{\"name\":\"" << json_escape(cls_name)
+        << "\",\"super\":\"" << json_escape(super_name)
+        << "\",\"supers\":[";
+    for (size_t i = 0; i < super_names.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << json_escape(super_names[i]) << "\"";
+    }
+
+    oss << "],\"properties\":[";
+    bool first_prop = true;
+    for (UStruct* s : chain) {
+        const std::string owner_name = safe_obj_name(s);
+        FField* props = nullptr;
+        if (!seh_read_struct_lists(s, &props, nullptr, nullptr)) continue;
+        for (FField* f = props; is_valid_user_ptr(f);) {
+            FName pname{};
+            int32_t offset = 0;
+            int32_t elem_size = 0;
+            FField* next_f = nullptr;
+            if (!seh_read_fproperty_basic(f, &pname, &offset, &elem_size, &next_f)) break;
+
+            char pbuf[256]{};
+            seh_read_fname_entry(ue.gnames(), pname, pbuf, sizeof(pbuf));
+            char tbuf[128]{};
+            seh_get_field_class_name(f, tbuf, sizeof(tbuf));
+
+            if (!first_prop) oss << ",";
+            first_prop = false;
+            oss << "{\"name\":\"" << json_escape(pbuf)
+                << "\",\"type\":\"" << json_escape(tbuf)
+                << "\",\"offset\":" << offset
+                << ",\"size\":" << elem_size
+                << ",\"owner\":\"" << json_escape(owner_name) << "\"}";
+            f = next_f;
+        }
+    }
+
+    oss << "],\"functions\":[";
+    bool first_fn = true;
+    for (UStruct* s : chain) {
+        const std::string owner_name = safe_obj_name(s);
+        UField* children = nullptr;
+        if (!seh_read_struct_lists(s, nullptr, &children, nullptr)) continue;
+        for (UField* c = children; is_valid_user_ptr(c);) {
+            UField* next_c = nullptr;
+            if (!seh_read_ufield_next(c, &next_c)) break;
+
+            std::string fn_name = safe_obj_name(c);
+            auto* ufn = static_cast<const UFunction*>(c);
+            int32_t parms_size = 0;
+            int32_t num_parms = 0;
+            uint32_t fn_flags = 0;
+            int32_t ret_offset = 0;
+            seh_read_ufunction_info(ufn, &parms_size, &num_parms, &fn_flags, &ret_offset);
+
+            if (!first_fn) oss << ",";
+            first_fn = false;
+            oss << "{\"name\":\"" << json_escape(fn_name)
+                << "\",\"parmsSize\":" << parms_size
+                << ",\"numParms\":" << num_parms
+                << ",\"flags\":" << fn_flags
+                << ",\"returnOffset\":" << ret_offset
+                << ",\"owner\":\"" << json_escape(owner_name)
+                << "\",\"params\":[";
+
+            FField* fn_props = nullptr;
+            if (seh_read_struct_lists(ufn, &fn_props, nullptr, nullptr)) {
+                bool first_param = true;
+                for (FField* pf = fn_props; is_valid_user_ptr(pf);) {
+                    FName ppname{};
+                    int32_t poff = 0;
+                    int32_t psize = 0;
+                    FField* pnext = nullptr;
+                    if (!seh_read_fproperty_basic(pf, &ppname, &poff, &psize, &pnext)) break;
+
+                    char ppbuf[256]{};
+                    seh_read_fname_entry(ue.gnames(), ppname, ppbuf, sizeof(ppbuf));
+                    char ptbuf[128]{};
+                    seh_get_field_class_name(pf, ptbuf, sizeof(ptbuf));
+
+                    if (!first_param) oss << ",";
+                    first_param = false;
+                    oss << "{\"name\":\"" << json_escape(ppbuf)
+                        << "\",\"type\":\"" << json_escape(ptbuf)
+                        << "\",\"offset\":" << poff
+                        << ",\"size\":" << psize << "}";
+                    pf = pnext;
+                }
+            }
+
+            oss << "]}";
+            c = next_c;
+        }
+    }
+    oss << "]}";
+
+    return copy_string_to_buffer(oss.str(), out_json, buffer_size);
 }
 
 const LhHostApi g_host_api = {
@@ -1081,7 +1958,16 @@ const LhHostApi g_host_api = {
     &api_register_mod_diagnostic,
     &api_export_class_metadata,
     &api_register_tick_callback,
-    &api_register_key_callback
+    &api_register_key_callback,
+    &api_get_function_info,
+    &api_find_live_instances,
+    &api_get_array_element_info,
+    &api_read_array_element_raw,
+    &api_write_object_string_property,
+    &api_find_datatable_row,
+    &api_set_text_input_capture,
+    &api_fname_find_or_add,
+    &api_export_class_metadata_ex
 };
 
 } // namespace

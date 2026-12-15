@@ -10,5 +10,6 @@
     <ProjectReference Include="..\Longhouse.Patching\Longhouse.Patching.csproj" />
     <ProjectReference Include="..\Longhouse.Butter\Longhouse.Butter.csproj" />
     <ProjectReference Include="..\Longhouse.UE5\Longhouse.UE5.csproj" />
+    <ProjectReference Include="..\Longhouse.Game\Longhouse.Game.csproj" />
   </ItemGroup>
 </Project>

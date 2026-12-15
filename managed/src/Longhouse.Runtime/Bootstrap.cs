@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Longhouse.Butter;
 using Longhouse.Core;
+using Longhouse.Game;
 using Longhouse.Interop;
 using Longhouse.Patching;
 
@@ -15,11 +16,14 @@ public sealed class LonghouseHostRuntime
     public IModPersistenceService Persistence { get; }
     public ILocalizationService Localization { get; }
     public IHotkeyService Hotkeys { get; }
+    public ITextInputService TextInput { get; }
     public IModSettingsService ModSettings { get; }
     public IGameThreadDispatcher GameThreadDispatcher { get; }
     // TODO - Coop: INetworkContext, ILonghouseNetwork, CoopHandshakeService, HostSettingsSyncService will be wired here.
     public UFunctionHookRegistry UFunctionHooks { get; }
     public ManagedPatchRegistry ManagedPatches { get; }
+    public GameLifecycleObserver LifecycleObserver { get; }
+    public LonghouseGameServiceContainer GameServices { get; }
 
     public string GameRootDirectory { get; }
     public string LonghouseDirectory { get; }
@@ -36,10 +40,12 @@ public sealed class LonghouseHostRuntime
         Persistence = new JsonModPersistenceService(longhouseDir);
         Localization = new JsonLocalizationService();
         Hotkeys = new HotkeyService();
+        TextInput = new TextInputService();
         ModSettings = new ModSettingsService();
         GameThreadDispatcher = new GameThreadDispatcher();
         UFunctionHooks = new UFunctionHookRegistry();
         ManagedPatches = new ManagedPatchRegistry();
+        LifecycleObserver = new GameLifecycleObserver(GameLifecycle, UFunctionHooks, logger);
         // TODO - Coop: register Co-Op services here.
 
         services.Register(EventBus);
@@ -47,10 +53,13 @@ public sealed class LonghouseHostRuntime
         services.Register(Persistence);
         services.Register(Localization);
         services.Register(Hotkeys);
+        services.Register(TextInput);
         services.Register(ModSettings);
         services.Register(GameThreadDispatcher);
         services.Register(UFunctionHooks);
         services.Register(ManagedPatches);
+
+        GameServices = LonghouseGameServices.RegisterAll(services, EventBus, GameLifecycle, UFunctionHooks, logger);
 
         ModLoader = new ModLoader(logger, services);
     }
@@ -62,23 +71,29 @@ public sealed class LonghouseHostRuntime
 
         if (NativeHostBridge.IsInitialized)
         {
+            LifecycleObserver.Start();
+
             NativeHostBridge.RegisterTickCallback(dt =>
             {
+                LifecycleObserver.OnTick(dt);
                 ModLoader.TickAll(dt);
                 GameLifecycle.NotifyTick(dt);
             });
 
-            NativeHostBridge.RegisterKeyCallback((vk, keyFlags) =>
+            NativeHostBridge.RegisterKeyCallback((vk, isDown, lhModifiers, isFocusLost) =>
             {
-                bool isDown = (keyFlags & 1) != 0;
-                if (!isDown) return;
+                if (isFocusLost)
+                {
+                    Hotkeys.ReleaseAllHeld();
+                    return;
+                }
 
                 var modifiers = KeyModifiers.None;
-                if ((keyFlags & 2) != 0) modifiers |= KeyModifiers.Control;
-                if ((keyFlags & 4) != 0) modifiers |= KeyModifiers.Shift;
-                if ((keyFlags & 8) != 0) modifiers |= KeyModifiers.Alt;
+                if ((lhModifiers & LhKeyModifiers.Control) != 0) modifiers |= KeyModifiers.Control;
+                if ((lhModifiers & LhKeyModifiers.Shift) != 0) modifiers |= KeyModifiers.Shift;
+                if ((lhModifiers & LhKeyModifiers.Alt) != 0) modifiers |= KeyModifiers.Alt;
 
-                Hotkeys.ProcessKeyEvent(vk, modifiers);
+                Hotkeys.ProcessKeyEvent(vk, modifiers, isDown);
             });
         }
 
@@ -87,6 +102,10 @@ public sealed class LonghouseHostRuntime
 
     public void Stop()
     {
+        LifecycleObserver.Dispose();
+        GameServices.Dispose();
+        TextInput.EndCapture(cancel: true);
+        Hotkeys.ReleaseAllHeld();
         ModLoader.UnloadAll();
     }
 }

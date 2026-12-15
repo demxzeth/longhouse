@@ -1,6 +1,6 @@
 # Справочник Longhouse Modding API
 
-Документация по управляемым API в `Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter` и `Longhouse.UE5` для **Medieval Dynasty** (UE 4.27 / UE5).
+Документация по управляемым API в `Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, `Longhouse.UE5` и `Longhouse.Game` для **Medieval Dynasty** (UE 4.27 / UE5).
 
 ---
 
@@ -24,7 +24,7 @@ public interface IMod
 - `Logger` (`ILogger`) — `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` (пишет в `longhouse_native.log`)
 - `Config` (`IConfigService`) — `Load<T>(fileName = "config.json")` и `Save<T>(config, fileName = "config.json")` в `ModDirectory`
 - `ModDirectory` / `LonghouseDirectory` (`string`)
-- `Services` (`IServiceProvider`) — доступ к `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `IModSettingsService`, `UFunctionHookRegistry`
+- `Services` (`IServiceProvider`) — доступ к `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `ITextInputService`, `IModSettingsService`, `IGameThreadDispatcher`, `UFunctionHookRegistry` и всем 13 доменным сервисам `Longhouse.Game`
 
 ### Разрешение зависимостей и отказоустойчивая диагностика
 `ModDependencyResolver` выполняет топологическую сортировку по `dependencies` из `mod.json` (с проверкой отсутствующих зависимостей и циклов), используя `loadPriority` для детерминированного порядка.
@@ -94,13 +94,14 @@ if (Context.Services.GetService(typeof(IEventBus)) is IEventBus eventBus)
 }
 ```
 
-Встроенные события жизненного цикла в `Longhouse.Butter` (`GameInitializedEvent` и `GameTickEvent` подключены нативно через `Bootstrap` / тик ~60 Гц; `SeasonChangedEvent`, `DayChangedEvent`, `SaveLoadedEvent`, `SaveSavingEvent` и `PlayerSpawnedEvent` — контракты событий для привязки к игровым `UFunction`-хукам):
+Встроенные события жизненного цикла в `Longhouse.Butter` **автоматически подключены** через `Longhouse.Runtime.GameLifecycleObserver` (опрос `BP_TimeManager_C.Time` и `PC_Player_C.PlayerCharacterReference` с интервалом 0.5 с и явным игнорированием `P_InitPawn_C`, плюс `ProcessEvent`-хуки на `GameplayStatics.LoadGameFromSlot` / `SaveGameToSlot`):
 - `GameInitializedEvent(string GameVersion)`
-- `GameTickEvent(float DeltaSeconds)`
+- `GameTickEvent(float DeltaSeconds)` (~60 Гц тик игрового потока)
 - `SaveLoadedEvent(string SaveSlotName)`
-- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent`)
+- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent` — `IsCancelled = true` отменяет оригинальный `SaveGameToSlot`)
 - `SeasonChangedEvent(Season PreviousSeason, Season NewSeason, int Year)`
 - `DayChangedEvent(int NewDay, Season CurrentSeason, int Year)`
+- `HourChangedEvent(int NewHour, int CurrentDay, Season CurrentSeason, int Year)`
 - `PlayerSpawnedEvent(nint PlayerControllerPtr, nint PawnPtr)`
 
 ### `IModPersistenceService`
@@ -117,10 +118,34 @@ localization.RegisterString("ru", "greeting", "Добро пожаловать, 
 string text = localization.Get("greeting", playerName);
 ```
 
-### `IHotkeyService`
-Регистрация горячих клавиш с модификаторами `KeyModifiers` (`None`, `Shift`, `Control`, `Alt`):
+### `IHotkeyService` (Нажатие и удержание / Push-to-Talk)
+Регистрация горячих клавиш по нажатию и **удержанию** (`RegisterHold`) с модификаторами `KeyModifiers` (`None`, `Shift`, `Control`, `Alt`). При потере фокуса окна (`WM_KILLFOCUS`) автоматически вызывается `ReleaseAllHeld()`, чтобы зажатые клавиши не «залипали» при Alt-Tab:
 ```csharp
 _hotkey = hotkeys.Register("my-mod.toggle", 0x77 /* VK_F8 */, KeyModifiers.Control, () => { /* ... */ });
+
+_ptt = hotkeys.RegisterHold(
+    "my-mod.ptt",
+    0x56 /* 'V' */,
+    KeyModifiers.None,
+    onPressed: () => Logger.Info("Push-to-talk включён"),
+    onReleased: () => Logger.Info("Push-to-talk выключен"));
+```
+
+### `ITextInputService` — Эксклюзивный захват текстового ввода
+Захват Unicode-ввода (`WM_CHAR`, Backspace, Enter, Escape, вставка Ctrl+V в UTF-8, стрелки Вверх/Вниз и `WM_KILLFOCUS`) напрямую из `WndProc` без утечки нажатий в игру:
+```csharp
+if (Context.Services.GetService(typeof(ITextInputService)) is ITextInputService textInput)
+{
+    var options = new TextInputCaptureOptions(
+        InitialText: "",
+        MaxLength: 256,
+        AllowPaste: true,
+        EndOnEnter: true,
+        EndOnEscape: true,
+        EndOnFocusLost: true);
+
+    _captureSession = textInput.BeginCapture(options, mySessionHandler); // реализует ITextInputSessionHandler
+}
 ```
 
 ### `IGameThreadDispatcher` — Диспетчеризация в игровой поток (Game Thread)
@@ -215,8 +240,24 @@ obj?.InvokeNoParams("MakeActive");
 obj?.InvokeWithFText("SetNPCText", "Здравствуй, путник!");
 child?.SetWidgetText("Обновлённый текст");
 
-// Чтение TArray<UObject*> и динамическое создание UMG-виджетов:
+// Чтение TArray, поиск в DataTable, создание FName, запись строк и динамическое создание UMG-виджетов:
 IReadOnlyList<UObject> children = child?.GetObjectArray("Slots") ?? Array.Empty<UObject>();
+FName rowName = FName.FindOrAdd("Item_Apple", allowCreate: true);
+obj?.WriteStringProperty("SpeakerName", "Расимир");
+
+// Fluent-конструктор UFunctionCall (автоматически определяет ParmsSize через GetFunctionInfo и смещения параметров):
+using (var call = UFunctionCall.Create(targetActor, "K2_GetActorLocation"))
+{
+    if (call.IsValid && call.TryInvoke() && call.TryGetResult(out FVector pos))
+    {
+        Logger.Info($"Актор в координатах ({pos.X}, {pos.Y}, {pos.Z})");
+    }
+}
+
+// Запросы по живому миру (пропускают CDO и объекты PendingKill):
+IReadOnlyList<UObject> npcs = UWorldQuery.FindLiveInstances("BP_NPC_C", persistentLevelOnly: true);
+IReadOnlyList<ActorDistanceResult> nearby = UWorldQuery.FindActorsInRadius(playerObj, radiusCm: 3000f, className: "BP_NPC_C");
+
 UClass? replyCls = UClass.Find("UI_Reply_C");
 if (obj != null && child != null && replyCls != null)
 {
@@ -226,7 +267,7 @@ if (obj != null && child != null && replyCls != null)
         UObject? panelSlot = child.AddChild(newWidget);
     }
 }
-string? classJson = cls?.ExportMetadataJson();
+string? classJson = cls?.ExportMetadataJson(includeSuper: true);
 // Декодирование 24-байтового FText-буфера из параметров ProcessEvent:
 // string? decoded = UObject.FTextToString(ftextBytes);
 ```
@@ -237,5 +278,40 @@ string? classJson = cls?.ExportMetadataJson();
   ```
 - **Интеграция с ванильным UMG**: подробное описание работы с `UI_MainMenu_C`, `UI_SocialPanel` и `UI_OptionsVerticalMenu_C` приведено в [Архитектуре UMG-меню модов](../modding/umg-mod-menu.md).
 - **LLM / AI-диалоги для NPC**: подробный пошаговый гайд с `IGameThreadDispatcher` и `UI_Dialogue_C` см. в [Создании мода с LLM / AI-диалогами](llm-npc-mod-guide.md).
+
+---
+
+## 5. `Longhouse.Game` — Доменные сервисы Medieval Dynasty
+
+`Longhouse.Game` предоставляет 13 типобезопасных, null-safe доменных сервисов, автоматически регистрируемых в `Bootstrap` через `LonghouseGameServices.RegisterAll(...)`. Все сервисы доступны через `Context.Services.GetService(typeof(IService))` и безопасно возвращают пустые/дефолтные значения при офлайн-выполнении (например, в юнит-тестах).
+
+| Интерфейс сервиса | Основные возможности |
+|---|---|
+| `IPlayerService` | `GetPlayerCharacter()` (находит `BP_PlayerCharacter_C`, игнорируя `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)`, `AdjustStat(PlayerStatKind, float)`, событие `PlayerDamaged` |
+| `IItemCatalogService` | Каталог `DT_Items`: `GetAllItems()`, `FindByRowName()`, `FindByNameOrAlias()`, `RegisterAlias()`, `RegisterItem()`, `RefreshFromDataTable()` |
+| `IInventoryService` | `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
+| `ITradeService` | `OpenTradeWindow(merchantActorPtr)`, одноразовый `IDisposable` модификатор `SetTemporaryPriceModifier(buyMult, sellMult, merchantActorPtr)`, `GetEffectivePriceModifier()`, событие `TransactionCompleted` |
+| `INpcService` | Стабильный `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()`, `GetFromActor()`, `FindByPersistentId()`, `FindNearbyNpcs()`, `SetAffection()`, `SetMood()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, событие `GiftGivenToNpc` |
+| `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` |
+| `INpcCombatSupportService` | `FindHostilesInRadius()`, `TryCommandNativeAttack()`, `ApplyCompanionStrike()` (вызывает `UGameplayStatics::ApplyDamage` через `UFunctionCall`), событие `HostileKilledNearby` |
+| `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()`, `StopActiveEmote()` |
+| `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()`, `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
+| `IDialogueUiService` | `RegisterCustomTopOption()` (возвращает `IDisposable`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()`, `TriggerVanillaReply()`, `ShowHudToast()` |
+| `IWorldSpeechBubbleService` | `ShowBubbleAboveNpc(npcActorPtr, text, durationSeconds)` |
+| `IWorldEnvironmentService` | `GetDateTime()` (`GameDateTime` с `TimeOfDayLabel`), `GetWeather()` (`WeatherSnapshot`) |
+| `ICrimeService` | Событие `CrimeCommitted`, `ReportCrime(CrimeEvent)` |
+
+```csharp
+using Longhouse.Game;
+
+if (Context.Services.GetService(typeof(IPlayerService)) is IPlayerService player &&
+    Context.Services.GetService(typeof(IInventoryService)) is IInventoryService inventory &&
+    Context.Services.GetService(typeof(IWorldEnvironmentService)) is IWorldEnvironmentService env)
+{
+    var state = player.GetSnapshot();
+    var dt = env.GetDateTime();
+    Logger.Info($"День {dt.Day} ({dt.TimeOfDayLabel}) | Монеты: {inventory.GetPlayerCoins()} | Здоровье: {state?.Health:F0}");
+}
+```
 
 <!-- TODO - Coop: Кооперативный мультиплеер запланирован в следующих версиях. -->

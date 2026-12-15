@@ -99,6 +99,16 @@ struct UField : public UObject {
 };
 static_assert(sizeof(UField) == 0x30, "UE 4.27 UField size must be 0x30");
 
+struct FFieldClass {
+    FName Name;
+    uint64_t Id;
+    uint64_t CastFlags;
+    uint32_t ClassFlags;
+    uint32_t Pad0;
+    FFieldClass* SuperClass;
+    struct FField* DefaultObject;
+};
+
 struct FField {
     void** VTable;
     void* ClassPrivate;
@@ -119,8 +129,32 @@ struct FProperty : public FField {
     uint16_t RepIndex;
     uint8_t BlueprintReplicationCondition;
     int32_t Offset_Internal;
+    FName RepNotifyFunc;
+    FProperty* PropertyLinkNext;
+    FProperty* NextRef;
+    FProperty* DestructorLinkNext;
+    FProperty* PostConstructLinkNext;
 };
 static_assert(offsetof(FProperty, Offset_Internal) == 0x4C, "UE 4.27 FProperty::Offset_Internal offset must be 0x4C");
+static_assert(sizeof(FProperty) == 0x78, "UE 4.27 FProperty size must be 0x78");
+
+struct FBoolProperty : public FProperty {
+    uint8_t FieldSize;
+    uint8_t ByteOffset;
+    uint8_t ByteMask;
+    uint8_t FieldMask;
+};
+static_assert(offsetof(FBoolProperty, FieldSize) == 0x78, "UE 4.27 FBoolProperty::FieldSize offset must be 0x78");
+
+struct FArrayProperty : public FProperty {
+    FProperty* Inner;
+};
+static_assert(offsetof(FArrayProperty, Inner) == 0x78, "UE 4.27 FArrayProperty::Inner offset must be 0x78");
+
+struct FStructProperty : public FProperty {
+    struct UStruct* Struct;
+};
+static_assert(offsetof(FStructProperty, Struct) == 0x78, "UE 4.27 FStructProperty::Struct offset must be 0x78");
 
 struct UStruct : public UField {
     uint8_t StructBaseChain[0x10];

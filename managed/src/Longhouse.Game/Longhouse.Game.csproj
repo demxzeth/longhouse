@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Longhouse.Game</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Longhouse.Core\Longhouse.Core.csproj" />
+    <ProjectReference Include="..\Longhouse.Butter\Longhouse.Butter.csproj" />
+    <ProjectReference Include="..\Longhouse.UE5\Longhouse.UE5.csproj" />
+    <ProjectReference Include="..\Longhouse.Patching\Longhouse.Patching.csproj" />
+  </ItemGroup>
+</Project>

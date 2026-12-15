@@ -86,8 +86,30 @@ typedef void (*LhTickCallback)(float delta_seconds, void* user_data);
 /**
  * Key event callback.
  * key_flags bitmask: bit 0 = is_down, bit 1 = Ctrl, bit 2 = Shift, bit 3 = Alt.
+ * When key_flags == -1 (virtual_key == 0), signals FocusLost / release all held keys.
  */
 typedef void (*LhKeyCallback)(int32_t virtual_key, int32_t key_flags, void* user_data);
+
+/**
+ * Text input capture event kinds.
+ * 0=Char, 1=Backspace, 2=Enter, 3=Escape, 4=PasteUtf8, 5=FocusLost, 6=ArrowUp, 7=ArrowDown.
+ */
+typedef enum LhTextInputEventKind {
+    LH_TEXT_INPUT_CHAR = 0,
+    LH_TEXT_INPUT_BACKSPACE = 1,
+    LH_TEXT_INPUT_ENTER = 2,
+    LH_TEXT_INPUT_ESCAPE = 3,
+    LH_TEXT_INPUT_PASTE_UTF8 = 4,
+    LH_TEXT_INPUT_FOCUS_LOST = 5,
+    LH_TEXT_INPUT_ARROW_UP = 6,
+    LH_TEXT_INPUT_ARROW_DOWN = 7
+} LhTextInputEventKind;
+
+typedef void (*LhTextInputCallback)(
+    int32_t event_kind,
+    uint32_t char_or_vk,
+    const char* utf8_payload,
+    void* user_data);
 
 /**
  * Host API table provided by native dwmapi.dll to Longhouse.Runtime.dll.
@@ -259,6 +281,51 @@ typedef struct LhHostApi {
     /* Tick & Key Callbacks (0.1.0) */
     int32_t (*register_tick_callback)(LhTickCallback callback, void* user_data);
     int32_t (*register_key_callback)(LhKeyCallback callback, void* user_data);
+
+    /* Wave 1+2 Extended Reflection, DataTable & Text Input Capture (0.1.0) */
+    int32_t (*get_function_info)(
+        void* ufunction,
+        int32_t* out_parms_size,
+        int32_t* out_num_parms,
+        uint32_t* out_function_flags,
+        int32_t* out_return_offset);
+    int32_t (*find_live_instances)(
+        void* target_uclass,
+        int32_t require_persistent_level,
+        void** out_objects,
+        int32_t max_objects);
+    int32_t (*get_array_element_info)(
+        void* uobject,
+        const char* prop_name,
+        int32_t* out_element_size,
+        void** out_inner_ustruct);
+    int32_t (*read_array_element_raw)(
+        void* uobject,
+        const char* prop_name,
+        int32_t index,
+        void* out_buffer,
+        int32_t buffer_size);
+    int32_t (*write_object_string_property)(
+        void* uobject,
+        const char* prop_name,
+        const char* utf8_value);
+    int32_t (*find_datatable_row)(
+        void* udatatable,
+        uint64_t row_fname,
+        void** out_row_data_ptr,
+        void** out_row_ustruct);
+    int32_t (*set_text_input_capture)(
+        int32_t enabled,
+        LhTextInputCallback callback,
+        void* user_data);
+    uint64_t (*fname_find_or_add)(
+        const char* utf8_name,
+        int32_t allow_create);
+    int32_t (*export_class_metadata_ex)(
+        void* uclass,
+        int32_t include_super,
+        char* out_json,
+        int32_t buffer_size);
 } LhHostApi;
 
 /**
@@ -281,5 +348,5 @@ typedef void (*LhManagedShutdownFn)(void);
 #ifdef __cplusplus
 }
 
-static_assert(sizeof(LhHostApi) == 8 + 48 * sizeof(void*), "LhHostApi layout must have no unexpected padding on Win64");
+static_assert(sizeof(LhHostApi) == 8 + 57 * sizeof(void*), "LhHostApi layout must have no unexpected padding on Win64");
 #endif

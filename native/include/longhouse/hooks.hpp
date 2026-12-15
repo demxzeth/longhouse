@@ -68,11 +68,15 @@ public:
     LhStatus enqueue_game_thread_task(LhGameThreadTaskCallback callback, void* user_data);
     void drain_game_thread_tasks();
 
-    /// Game Thread identity and Tick/Key reverse callbacks.
+    /// Game Thread identity and Tick/Key/TextInput reverse callbacks.
     void set_game_thread_id(uint32_t thread_id);
     LhStatus register_tick_callback(LhTickCallback callback, void* user_data);
     LhStatus register_key_callback(LhKeyCallback callback, void* user_data);
     void dispatch_key_event(int32_t virtual_key, int32_t key_flags);
+
+    LhStatus set_text_input_capture(bool enabled, LhTextInputCallback callback, void* user_data);
+    bool is_text_input_captured() const;
+    void dispatch_text_input_event(int32_t event_kind, uint32_t char_or_vk, const char* utf8_payload);
 
 private:
     HookManager() = default;
@@ -126,6 +130,9 @@ private:
     std::chrono::steady_clock::time_point last_tick_time_{};
     LhKeyCallback key_callback_ = nullptr;
     void* key_user_data_ = nullptr;
+    std::atomic<bool> text_input_captured_{false};
+    LhTextInputCallback text_input_callback_ = nullptr;
+    void* text_input_user_data_ = nullptr;
 };
 
 } // namespace longhouse

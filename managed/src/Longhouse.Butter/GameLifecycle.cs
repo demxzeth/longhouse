@@ -18,6 +18,7 @@ public sealed record SaveSavingEvent(string SaveSlotName) : ICancellableEvent
 
 public sealed record SeasonChangedEvent(Season PreviousSeason, Season NewSeason, int Year);
 public sealed record DayChangedEvent(int NewDay, Season CurrentSeason, int Year);
+public sealed record HourChangedEvent(int NewHour, int CurrentDay, Season CurrentSeason, int Year);
 public sealed record PlayerSpawnedEvent(nint PlayerControllerPtr, nint PawnPtr);
 
 public interface IGameLifecycleService
@@ -25,12 +26,14 @@ public interface IGameLifecycleService
     Season CurrentSeason { get; }
     int CurrentYear { get; }
     int CurrentDay { get; }
+    int CurrentHour { get; }
     void NotifyGameInitialized(string gameVersion);
     void NotifyTick(float deltaSeconds);
     void NotifySaveLoaded(string saveSlotName);
     bool NotifySaveSaving(string saveSlotName);
     void NotifySeasonChanged(Season newSeason, int year);
     void NotifyDayChanged(int newDay, Season currentSeason, int year);
+    void NotifyHourChanged(int newHour, int currentDay, Season currentSeason, int year);
     void NotifyPlayerSpawned(nint playerControllerPtr, nint pawnPtr);
 }
 
@@ -41,6 +44,7 @@ public sealed class GameLifecycleService : IGameLifecycleService
     public Season CurrentSeason { get; private set; } = Season.Spring;
     public int CurrentYear { get; private set; } = 1;
     public int CurrentDay { get; private set; } = 1;
+    public int CurrentHour { get; private set; }
 
     public GameLifecycleService(IEventBus eventBus)
     {
@@ -77,6 +81,15 @@ public sealed class GameLifecycleService : IGameLifecycleService
         CurrentSeason = currentSeason;
         CurrentYear = year;
         _eventBus.Publish(new DayChangedEvent(newDay, currentSeason, year));
+    }
+
+    public void NotifyHourChanged(int newHour, int currentDay, Season currentSeason, int year)
+    {
+        CurrentHour = newHour;
+        CurrentDay = currentDay;
+        CurrentSeason = currentSeason;
+        CurrentYear = year;
+        _eventBus.Publish(new HourChangedEvent(newHour, currentDay, currentSeason, year));
     }
 
     public void NotifyPlayerSpawned(nint playerControllerPtr, nint pawnPtr)

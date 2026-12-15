@@ -34,6 +34,27 @@ public enum LhHookPhase : int
     Postfix = 1
 }
 
+[Flags]
+public enum LhKeyModifiers : int
+{
+    None = 0,
+    Shift = 1 << 0,
+    Control = 1 << 1,
+    Alt = 1 << 2
+}
+
+public enum LhTextInputEventKind : int
+{
+    Char = 0,
+    Backspace = 1,
+    Enter = 2,
+    Escape = 3,
+    PasteUtf8 = 4,
+    FocusLost = 5,
+    ArrowUp = 6,
+    ArrowDown = 7
+}
+
 // TODO - Coop: LhNetMode and Co-Op ABI functions will be added when Co-Op support is implemented.
 
 /// <summary>
@@ -115,4 +136,15 @@ public unsafe struct LhHostApi
     // Reverse Callbacks (0.1.0 Hardening)
     public delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<float, nint, void>, nint, int> RegisterTickCallback;
     public delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<int, int, nint, void>, nint, int> RegisterKeyCallback;
+
+    // Wave 1+2 Extended Reflection, DataTable & Text Input Capture (0.1.0)
+    public delegate* unmanaged[Cdecl]<nint, int*, int*, uint*, int*, int> GetFunctionInfo;
+    public delegate* unmanaged[Cdecl]<nint, int, nint*, int, int> FindLiveInstances;
+    public delegate* unmanaged[Cdecl]<nint, byte*, int*, nint*, int> GetArrayElementInfo;
+    public delegate* unmanaged[Cdecl]<nint, byte*, int, void*, int, int> ReadArrayElementRaw;
+    public delegate* unmanaged[Cdecl]<nint, byte*, byte*, int> WriteObjectStringProperty;
+    public delegate* unmanaged[Cdecl]<nint, ulong, nint*, nint*, int> FindDataTableRow;
+    public delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, uint, byte*, nint, void>, nint, int> SetTextInputCapture;
+    public delegate* unmanaged[Cdecl]<byte*, int, ulong> FNameFindOrAdd;
+    public delegate* unmanaged[Cdecl]<nint, int, byte*, int, int> ExportClassMetadataEx;
 }

@@ -618,8 +618,39 @@ bool point_in_button(int x, int y) {
            y >= static_cast<int>(kBtnY) && y <= static_cast<int>(kBtnY + kBtnH);
 }
 
+std::string read_clipboard_utf8() {
+    if (!OpenClipboard(nullptr)) {
+        return {};
+    }
+    std::string result;
+    HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+    if (hdata) {
+        const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(hdata));
+        if (wstr) {
+            const int wlen = static_cast<int>(wcslen(wstr));
+            if (wlen > 0) {
+                const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, nullptr, 0, nullptr, nullptr);
+                if (needed > 0) {
+                    result.resize(static_cast<size_t>(needed));
+                    WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, result.data(), needed, nullptr, nullptr);
+                }
+            }
+            GlobalUnlock(hdata);
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+
 LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
+        case WM_KILLFOCUS: {
+            if (HookManager::instance().is_text_input_captured()) {
+                HookManager::instance().dispatch_text_input_event(LH_TEXT_INPUT_FOCUS_LOST, 0, nullptr);
+            }
+            HookManager::instance().dispatch_key_event(0, -1);
+            break;
+        }
         case WM_MOUSEMOVE: {
             g_dx.mouse_x.store(static_cast<int>(static_cast<short>(LOWORD(lparam))), std::memory_order_relaxed);
             g_dx.mouse_y.store(static_cast<int>(static_cast<short>(HIWORD(lparam))), std::memory_order_relaxed);
@@ -644,6 +675,21 @@ LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 }
                 return 0;
             }
+            if (HookManager::instance().is_text_input_captured()) {
+                const wchar_t ch = static_cast<wchar_t>(wparam);
+                if (ch >= 0x20 && ch != 0x7F) {
+                    char utf8_buf[8]{};
+                    int n = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, utf8_buf, static_cast<int>(sizeof(utf8_buf) - 1), nullptr, nullptr);
+                    if (n > 0) {
+                        utf8_buf[n] = '\0';
+                        HookManager::instance().dispatch_text_input_event(
+                            LH_TEXT_INPUT_CHAR,
+                            static_cast<uint32_t>(ch),
+                            utf8_buf);
+                    }
+                }
+                return 0;
+            }
             break;
         }
         case WM_KEYDOWN:
@@ -657,6 +703,28 @@ LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                         return 0;
                     }
                 }
+            } else if (HookManager::instance().is_text_input_captured()) {
+                if (msg == WM_KEYDOWN) {
+                    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    if (wparam == VK_BACK) {
+                        HookManager::instance().dispatch_text_input_event(LH_TEXT_INPUT_BACKSPACE, VK_BACK, nullptr);
+                    } else if (wparam == VK_RETURN) {
+                        HookManager::instance().dispatch_text_input_event(LH_TEXT_INPUT_ENTER, VK_RETURN, nullptr);
+                    } else if (wparam == VK_ESCAPE) {
+                        HookManager::instance().dispatch_text_input_event(LH_TEXT_INPUT_ESCAPE, VK_ESCAPE, nullptr);
+                    } else if (wparam == VK_UP) {
+                        HookManager::instance().dispatch_text_input_event(LH_TEXT_INPUT_ARROW_UP, VK_UP, nullptr);
+                    } else if (wparam == VK_DOWN) {
+                        HookManager::instance().dispatch_text_input_event(LH_TEXT_INPUT_ARROW_DOWN, VK_DOWN, nullptr);
+                    } else if (wparam == 'V' && ctrl) {
+                        std::string clip = read_clipboard_utf8();
+                        HookManager::instance().dispatch_text_input_event(
+                            LH_TEXT_INPUT_PASTE_UTF8,
+                            static_cast<uint32_t>('V'),
+                            clip.c_str());
+                    }
+                }
+                return 0;
             } else {
                 const int32_t key_flags =
                     (msg == WM_KEYDOWN ? 1 : 0) |

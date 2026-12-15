@@ -1,0 +1,157 @@
+using Longhouse.Butter;
+using Longhouse.Core;
+using Longhouse.Patching;
+
+namespace Longhouse.Game;
+
+/// <summary>
+/// Holds the instantiated domain services registered by <see cref="LonghouseGameServices.RegisterAll"/>
+/// so the host runtime can cleanly dispose hooks on shutdown.
+/// </summary>
+public sealed class LonghouseGameServiceContainer : IDisposable
+{
+    private readonly List<IDisposable> _disposables;
+    private bool _disposed;
+
+    public IPlayerService Player { get; }
+    public IItemCatalogService ItemCatalog { get; }
+    public IInventoryService Inventory { get; }
+    public ITradeService Trade { get; }
+    public INpcService Npc { get; }
+    public INpcNavigationService NpcNavigation { get; }
+    public INpcCombatSupportService NpcCombatSupport { get; }
+    public INpcAnimationService NpcAnimation { get; }
+    public IVillageService Village { get; }
+    public IDialogueUiService DialogueUi { get; }
+    public IWorldSpeechBubbleService WorldSpeechBubble { get; }
+    public IWorldEnvironmentService WorldEnvironment { get; }
+    public ICrimeService Crime { get; }
+
+    internal LonghouseGameServiceContainer(
+        IPlayerService player,
+        IItemCatalogService itemCatalog,
+        IInventoryService inventory,
+        ITradeService trade,
+        INpcService npc,
+        INpcNavigationService npcNavigation,
+        INpcCombatSupportService npcCombatSupport,
+        INpcAnimationService npcAnimation,
+        IVillageService village,
+        IDialogueUiService dialogueUi,
+        IWorldSpeechBubbleService worldSpeechBubble,
+        IWorldEnvironmentService worldEnvironment,
+        ICrimeService crime,
+        List<IDisposable> disposables)
+    {
+        Player = player;
+        ItemCatalog = itemCatalog;
+        Inventory = inventory;
+        Trade = trade;
+        Npc = npc;
+        NpcNavigation = npcNavigation;
+        NpcCombatSupport = npcCombatSupport;
+        NpcAnimation = npcAnimation;
+        Village = village;
+        DialogueUi = dialogueUi;
+        WorldSpeechBubble = worldSpeechBubble;
+        WorldEnvironment = worldEnvironment;
+        Crime = crime;
+        _disposables = disposables;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (var d in _disposables)
+        {
+            d.Dispose();
+        }
+
+        _disposables.Clear();
+    }
+}
+
+/// <summary>
+/// Registration entry point for wiring all 13 <c>Longhouse.Game</c> domain services into
+/// <see cref="SimpleServiceProvider"/> inside <c>Longhouse.Runtime</c>'s <c>Bootstrap.cs</c>.
+/// </summary>
+public static class LonghouseGameServices
+{
+    /// <summary>
+    /// Instantiates and registers all <c>Longhouse.Game</c> domain services into <paramref name="services"/>.
+    /// Automatically resolves <see cref="IEventBus"/>, <see cref="IGameLifecycleService"/>, and
+    /// <see cref="UFunctionHookRegistry"/> from <paramref name="services"/> when not explicitly supplied.
+    /// </summary>
+    public static LonghouseGameServiceContainer RegisterAll(
+        SimpleServiceProvider services,
+        IEventBus? eventBus = null,
+        IGameLifecycleService? lifecycle = null,
+        UFunctionHookRegistry? hooks = null,
+        ILogger? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        eventBus ??= services.GetService(typeof(IEventBus)) as IEventBus;
+        lifecycle ??= services.GetService(typeof(IGameLifecycleService)) as IGameLifecycleService;
+        hooks ??= services.GetService(typeof(UFunctionHookRegistry)) as UFunctionHookRegistry;
+
+        var player = new PlayerService(eventBus, hooks, logger);
+        var itemCatalog = new ItemCatalogService();
+        var inventory = new InventoryService(player, itemCatalog);
+        var trade = new TradeService(eventBus, hooks, logger);
+        var worldEnv = new WorldEnvironmentService(lifecycle);
+        var npc = new NpcService(player, worldEnv, eventBus, hooks, logger);
+        var npcNav = new NpcNavigationService();
+        var npcCombat = new NpcCombatSupportService(eventBus, hooks, logger);
+        var npcAnim = new NpcAnimationService();
+        var village = new VillageService();
+        var dialogueUi = new DialogueUiService(hooks, logger);
+        var speechBubble = new WorldSpeechBubbleService();
+        var crime = new CrimeService(eventBus, hooks, logger);
+
+        services.Register<IPlayerService>(player);
+        services.Register<IItemCatalogService>(itemCatalog);
+        services.Register<IInventoryService>(inventory);
+        services.Register<ITradeService>(trade);
+        services.Register<INpcService>(npc);
+        services.Register<INpcNavigationService>(npcNav);
+        services.Register<INpcCombatSupportService>(npcCombat);
+        services.Register<INpcAnimationService>(npcAnim);
+        services.Register<IVillageService>(village);
+        services.Register<IDialogueUiService>(dialogueUi);
+        services.Register<IWorldSpeechBubbleService>(speechBubble);
+        services.Register<IWorldEnvironmentService>(worldEnv);
+        services.Register<ICrimeService>(crime);
+
+        var disposables = new List<IDisposable>
+        {
+            player,
+            trade,
+            npc,
+            npcCombat,
+            dialogueUi,
+            crime
+        };
+
+        return new LonghouseGameServiceContainer(
+            player,
+            itemCatalog,
+            inventory,
+            trade,
+            npc,
+            npcNav,
+            npcCombat,
+            npcAnim,
+            village,
+            dialogueUi,
+            speechBubble,
+            worldEnv,
+            crime,
+            disposables);
+    }
+}

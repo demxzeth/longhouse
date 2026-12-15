@@ -11,36 +11,56 @@ public enum KeyModifiers
 
 public sealed record HotkeyBinding(string Id, int VirtualKey, KeyModifiers Modifiers, Action Callback);
 
+public sealed record HoldHotkeyBinding(
+    string Id,
+    int VirtualKey,
+    KeyModifiers Modifiers,
+    Action OnPressed,
+    Action OnReleased);
+
 public interface IHotkeyService
 {
     IDisposable Register(string id, int virtualKey, KeyModifiers modifiers, Action callback);
+    IDisposable RegisterHold(string id, int virtualKey, KeyModifiers modifiers, Action onPressed, Action onReleased);
     bool ProcessKeyEvent(int virtualKey, KeyModifiers modifiers);
+    bool ProcessKeyEvent(int virtualKey, KeyModifiers modifiers, bool isDown);
+    void ReleaseAllHeld();
 }
 
 public sealed class HotkeyService : IHotkeyService
 {
     private sealed class Token : IDisposable
     {
-        private readonly HotkeyService _service;
-        private readonly HotkeyBinding _binding;
+        private readonly Action _onDispose;
         private int _disposed;
 
-        public Token(HotkeyService service, HotkeyBinding binding)
+        public Token(Action onDispose)
         {
-            _service = service;
-            _binding = binding;
+            _onDispose = onDispose;
         }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                _service.Unregister(_binding);
+                _onDispose();
             }
         }
     }
 
+    private sealed class HoldState
+    {
+        public HoldHotkeyBinding Binding { get; }
+        public bool IsHeld { get; set; }
+
+        public HoldState(HoldHotkeyBinding binding)
+        {
+            Binding = binding;
+        }
+    }
+
     private readonly List<HotkeyBinding> _bindings = new();
+    private readonly List<HoldState> _holdBindings = new();
     private readonly object _gate = new();
 
     public IDisposable Register(string id, int virtualKey, KeyModifiers modifiers, Action callback)
@@ -52,25 +72,112 @@ public sealed class HotkeyService : IHotkeyService
             _bindings.Add(binding);
         }
 
-        return new Token(this, binding);
+        return new Token(() => Unregister(binding));
+    }
+
+    public IDisposable RegisterHold(
+        string id,
+        int virtualKey,
+        KeyModifiers modifiers,
+        Action onPressed,
+        Action onReleased)
+    {
+        ArgumentNullException.ThrowIfNull(onPressed);
+        ArgumentNullException.ThrowIfNull(onReleased);
+        var state = new HoldState(new HoldHotkeyBinding(id, virtualKey, modifiers, onPressed, onReleased));
+        lock (_gate)
+        {
+            _holdBindings.Add(state);
+        }
+
+        return new Token(() => UnregisterHold(state));
     }
 
     public bool ProcessKeyEvent(int virtualKey, KeyModifiers modifiers)
+        => ProcessKeyEvent(virtualKey, modifiers, isDown: true);
+
+    public bool ProcessKeyEvent(int virtualKey, KeyModifiers modifiers, bool isDown)
     {
-        List<HotkeyBinding> matches;
+        if (isDown)
+        {
+            List<HotkeyBinding> pressMatches;
+            List<Action> holdPressed = new();
+
+            lock (_gate)
+            {
+                pressMatches = _bindings
+                    .Where(b => b.VirtualKey == virtualKey && b.Modifiers == modifiers)
+                    .ToList();
+
+                foreach (var hold in _holdBindings)
+                {
+                    if (!hold.IsHeld && hold.Binding.VirtualKey == virtualKey && hold.Binding.Modifiers == modifiers)
+                    {
+                        hold.IsHeld = true;
+                        holdPressed.Add(hold.Binding.OnPressed);
+                    }
+                }
+            }
+
+            foreach (var match in pressMatches)
+            {
+                match.Callback();
+            }
+
+            foreach (var cb in holdPressed)
+            {
+                cb();
+            }
+
+            return pressMatches.Count > 0 || holdPressed.Count > 0;
+        }
+        else
+        {
+            List<Action> holdReleased = new();
+
+            lock (_gate)
+            {
+                foreach (var hold in _holdBindings)
+                {
+                    // Match on VirtualKey regardless of current modifiers so releasing a modifier
+                    // before the main key still cleanly ends the hold state.
+                    if (hold.IsHeld && hold.Binding.VirtualKey == virtualKey)
+                    {
+                        hold.IsHeld = false;
+                        holdReleased.Add(hold.Binding.OnReleased);
+                    }
+                }
+            }
+
+            foreach (var cb in holdReleased)
+            {
+                cb();
+            }
+
+            return holdReleased.Count > 0;
+        }
+    }
+
+    public void ReleaseAllHeld()
+    {
+        List<Action> toRelease = new();
+
         lock (_gate)
         {
-            matches = _bindings
-                .Where(b => b.VirtualKey == virtualKey && b.Modifiers == modifiers)
-                .ToList();
+            foreach (var hold in _holdBindings)
+            {
+                if (hold.IsHeld)
+                {
+                    hold.IsHeld = false;
+                    toRelease.Add(hold.Binding.OnReleased);
+                }
+            }
         }
 
-        foreach (var match in matches)
+        foreach (var cb in toRelease)
         {
-            match.Callback();
+            cb();
         }
-
-        return matches.Count > 0;
     }
 
     private void Unregister(HotkeyBinding binding)
@@ -78,6 +185,22 @@ public sealed class HotkeyService : IHotkeyService
         lock (_gate)
         {
             _bindings.Remove(binding);
+        }
+    }
+
+    private void UnregisterHold(HoldState state)
+    {
+        bool wasHeld;
+        lock (_gate)
+        {
+            wasHeld = state.IsHeld;
+            state.IsHeld = false;
+            _holdBindings.Remove(state);
+        }
+
+        if (wasHeld)
+        {
+            state.Binding.OnReleased();
         }
     }
 }

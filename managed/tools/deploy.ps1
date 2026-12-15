@@ -34,6 +34,10 @@ if (-not (Test-Path (Join-Path $runtimeOut "Longhouse.Runtime.dll"))) {
     throw "Managed runtime output not found at '$runtimeOut'."
 }
 
+if (-not (Test-Path (Join-Path $runtimeOut "Longhouse.Game.dll"))) {
+    throw "Managed domain SDK (Longhouse.Game.dll) not found at '$runtimeOut'."
+}
+
 function Stage-ToTarget {
     param([string]$TargetRoot)
 

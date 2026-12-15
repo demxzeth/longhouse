@@ -1,6 +1,64 @@
+using System.Runtime.InteropServices;
 using Longhouse.Interop;
 
 namespace Longhouse.UE5;
+
+[StructLayout(LayoutKind.Sequential)]
+public struct FVector : IEquatable<FVector>
+{
+    public float X;
+    public float Y;
+    public float Z;
+
+    public FVector(float x, float y, float z)
+    {
+        X = x;
+        Y = y;
+        Z = z;
+    }
+
+    public float LengthSquared => X * X + Y * Y + Z * Z;
+    public float Length => MathF.Sqrt(LengthSquared);
+
+    public static float DistanceSquared(FVector a, FVector b)
+    {
+        float dx = a.X - b.X;
+        float dy = a.Y - b.Y;
+        float dz = a.Z - b.Z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    public static float Distance(FVector a, FVector b) => MathF.Sqrt(DistanceSquared(a, b));
+
+    public static FVector operator +(FVector a, FVector b) => new(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+    public static FVector operator -(FVector a, FVector b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+    public static FVector operator *(FVector a, float s) => new(a.X * s, a.Y * s, a.Z * s);
+
+    public bool Equals(FVector other) => X.Equals(other.X) && Y.Equals(other.Y) && Z.Equals(other.Z);
+    public override bool Equals(object? obj) => obj is FVector other && Equals(other);
+    public override int GetHashCode() => HashCode.Combine(X, Y, Z);
+    public override string ToString() => $"({X:F1}, {Y:F1}, {Z:F1})";
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct FRotator : IEquatable<FRotator>
+{
+    public float Pitch;
+    public float Yaw;
+    public float Roll;
+
+    public FRotator(float pitch, float yaw, float roll)
+    {
+        Pitch = pitch;
+        Yaw = yaw;
+        Roll = roll;
+    }
+
+    public bool Equals(FRotator other) => Pitch.Equals(other.Pitch) && Yaw.Equals(other.Yaw) && Roll.Equals(other.Roll);
+    public override bool Equals(object? obj) => obj is FRotator other && Equals(other);
+    public override int GetHashCode() => HashCode.Combine(Pitch, Yaw, Roll);
+    public override string ToString() => $"(P={Pitch:F1}, Y={Yaw:F1}, R={Roll:F1})";
+}
 
 public class UObject
 {
@@ -112,6 +170,55 @@ public class UObject
 
         return NativeHostBridge.TryReadObjectStringProperty(Address, propertyName, out value);
     }
+
+    public bool WriteStringProperty(string propertyName, string value)
+        => IsValid && NativeHostBridge.WriteObjectStringProperty(Address, propertyName, value);
+
+    public bool TryGetArrayElementInfo(string propName, out int elementSize, out nint innerUStruct)
+    {
+        if (!IsValid)
+        {
+            elementSize = 0;
+            innerUStruct = 0;
+            return false;
+        }
+
+        return NativeHostBridge.TryGetArrayElementInfo(Address, propName, out elementSize, out innerUStruct);
+    }
+
+    public bool TryReadArrayElementRaw(string propName, int index, Span<byte> outBuffer)
+        => IsValid && NativeHostBridge.TryReadArrayElementRaw(Address, propName, index, outBuffer);
+
+    public byte[]? ReadArrayElementRaw(string propName, int index)
+    {
+        if (!TryGetArrayElementInfo(propName, out int elementSize, out _) || elementSize <= 0)
+        {
+            return null;
+        }
+
+        var buf = new byte[elementSize];
+        return TryReadArrayElementRaw(propName, index, buf) ? buf : null;
+    }
+
+    public bool TryFindDataTableRow(FName rowName, out nint rowDataPtr, out nint rowUStruct)
+    {
+        if (!IsValid || rowName.IsNone)
+        {
+            rowDataPtr = 0;
+            rowUStruct = 0;
+            return false;
+        }
+
+        return NativeHostBridge.TryFindDataTableRow(Address, rowName.RawValue, out rowDataPtr, out rowUStruct);
+    }
+
+    public bool TryFindDataTableRow(string rowName, out nint rowDataPtr, out nint rowUStruct)
+    {
+        var fname = FName.FindOrAdd(rowName, allowCreate: false);
+        return TryFindDataTableRow(fname, out rowDataPtr, out rowUStruct);
+    }
+
+    public UFunctionCall Call(string functionName) => UFunctionCall.Create(this, functionName);
 
     public static string? FTextToString(ReadOnlySpan<byte> ftextBytes)
         => NativeHostBridge.FTextToString(ftextBytes);
@@ -249,11 +356,33 @@ public class UClass : UObject
 
     public string? ExportMetadataJson()
         => IsValid ? NativeHostBridge.ExportClassMetadata(Address) : null;
+
+    public string? ExportMetadataJson(bool includeSuper)
+        => IsValid ? NativeHostBridge.ExportClassMetadataEx(Address, includeSuper) : null;
 }
 
 public class UFunction : UObject
 {
     public UFunction(nint address) : base(address) { }
+
+    public bool TryGetInfo(out int parmsSize, out int numParms, out uint functionFlags, out int returnOffset)
+    {
+        if (!IsValid)
+        {
+            parmsSize = 0;
+            numParms = 0;
+            functionFlags = 0;
+            returnOffset = -1;
+            return false;
+        }
+
+        return NativeHostBridge.TryGetFunctionInfo(Address, out parmsSize, out numParms, out functionFlags, out returnOffset);
+    }
+
+    public bool TryGetPropertyOffset(string propName, out int offset, out int elementSize)
+        => IsValid
+            ? NativeHostBridge.TryGetPropertyOffset(Address, propName, out offset, out elementSize)
+            : (offset = elementSize = 0) != 0;
 
     public void Invoke(UObject target, nint @params = 0)
         => target.ProcessEvent(this, @params);

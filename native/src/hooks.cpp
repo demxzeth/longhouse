@@ -594,4 +594,43 @@ void HookManager::dispatch_key_event(int32_t virtual_key, int32_t key_flags) {
     }
 }
 
+LhStatus HookManager::set_text_input_capture(bool enabled, LhTextInputCallback callback, void* user_data) {
+    if (enabled && !callback) {
+        return LH_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    if (enabled) {
+        text_input_callback_ = callback;
+        text_input_user_data_ = user_data;
+        text_input_captured_.store(true, std::memory_order_release);
+    } else {
+        text_input_captured_.store(false, std::memory_order_release);
+        text_input_callback_ = nullptr;
+        text_input_user_data_ = nullptr;
+    }
+    return LH_OK;
+}
+
+bool HookManager::is_text_input_captured() const {
+    return text_input_captured_.load(std::memory_order_acquire);
+}
+
+void HookManager::dispatch_text_input_event(int32_t event_kind, uint32_t char_or_vk, const char* utf8_payload) {
+    if (!text_input_captured_.load(std::memory_order_acquire)) {
+        return;
+    }
+    LhTextInputCallback cb = nullptr;
+    void* ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        if (text_input_captured_.load(std::memory_order_relaxed)) {
+            cb = text_input_callback_;
+            ud = text_input_user_data_;
+        }
+    }
+    if (cb) {
+        cb(event_kind, char_or_vk, utf8_payload, ud);
+    }
+}
+
 } // namespace longhouse

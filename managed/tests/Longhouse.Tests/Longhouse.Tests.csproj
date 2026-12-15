@@ -16,6 +16,7 @@
     <ProjectReference Include="..\..\src\Longhouse.Patching\Longhouse.Patching.csproj" />
     <ProjectReference Include="..\..\src\Longhouse.Butter\Longhouse.Butter.csproj" />
     <ProjectReference Include="..\..\src\Longhouse.UE5\Longhouse.UE5.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Game\Longhouse.Game.csproj" />
     <ProjectReference Include="..\..\src\Longhouse.Runtime\Longhouse.Runtime.csproj" />
     <ProjectReference Include="..\..\samples\Longhouse.SampleMod\Longhouse.SampleMod.csproj" />
   </ItemGroup>
