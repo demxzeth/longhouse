@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Longhouse.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Longhouse.Interop\Longhouse.Interop.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Core\Longhouse.Core.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Patching\Longhouse.Patching.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Butter\Longhouse.Butter.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.UE5\Longhouse.UE5.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Runtime\Longhouse.Runtime.csproj" />
+    <ProjectReference Include="..\..\samples\Longhouse.SampleMod\Longhouse.SampleMod.csproj" />
+  </ItemGroup>
+</Project>

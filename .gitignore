@@ -1,0 +1,47 @@
+# Visual Studio / MSVC / CMake
+.vs/
+out/
+build/
+cmake-build-*/
+CMakeUserPresets.json
+*.user
+*.suo
+*.sln.docstates
+*.VC.db
+*.VC.opendb
+*.ipch
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.idb
+*.tlog
+*.log
+
+# .NET / C#
+bin/
+obj/
+TestResults/
+*.nupkg
+*.snupkg
+project.lock.json
+.dotnet/
+
+# Longhouse runtime & local game deployment artifacts
+dist/
+native/build/
+Longhouse/Logs/
+Longhouse/Cache/
+Longhouse/SDK/
+*.dmp
+
+# Editors & OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+.DS_Store
+Thumbs.db
+Desktop.ini

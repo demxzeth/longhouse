@@ -1,0 +1,285 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Longhouse Native <-> Managed C ABI (Win64)
+ * Version 0.1.0
+ */
+#define LH_ABI_VERSION 0x00000100u
+
+typedef enum LhStatus {
+    LH_OK = 0,
+    LH_ERR_INVALID_ARG = -1,
+    LH_ERR_NOT_FOUND = -2,
+    LH_ERR_ALREADY_EXISTS = -3,
+    LH_ERR_NOT_INITIALIZED = -4,
+    LH_ERR_HOOK_FAILED = -5,
+    LH_ERR_INTERNAL = -6
+} LhStatus;
+
+typedef enum LhLogLevel {
+    LH_LOG_TRACE = 0,
+    LH_LOG_DEBUG = 1,
+    LH_LOG_INFO = 2,
+    LH_LOG_WARN = 3,
+    LH_LOG_ERROR = 4,
+    LH_LOG_FATAL = 5
+} LhLogLevel;
+
+typedef enum LhHookPhase {
+    LH_HOOK_PREFIX = 0,
+    LH_HOOK_POSTFIX = 1
+} LhHookPhase;
+
+/* TODO - Coop: LhNetMode */
+
+/**
+ * Callback invoked for UObject::ProcessEvent hooks.
+ *
+ * For LH_HOOK_PREFIX:
+ *   Return 0 to continue execution (subsequent prefixes and original ProcessEvent).
+ *   Return non-zero to skip calling the original ProcessEvent (postfixes still run unless handled otherwise).
+ * For LH_HOOK_POSTFIX:
+ *   Return value is ignored (return 0).
+ */
+typedef int32_t (*LhProcessEventCallback)(
+    void* uobject,
+    void* ufunction,
+    void* params,
+    void* user_data);
+
+typedef void (*LhModBoolChangedCallback)(
+    const char* mod_id,
+    const char* key,
+    int32_t new_value,
+    void* user_data);
+
+typedef void (*LhModFloatChangedCallback)(
+    const char* mod_id,
+    const char* key,
+    float new_value,
+    void* user_data);
+
+typedef void (*LhGameThreadTaskCallback)(void* user_data);
+
+typedef void (*LhModStringChangedCallback)(
+    const char* mod_id,
+    const char* key,
+    const char* new_value,
+    void* user_data);
+
+typedef void (*LhModDropdownChangedCallback)(
+    const char* mod_id,
+    const char* key,
+    int32_t new_index,
+    const char* new_option,
+    void* user_data);
+
+typedef void (*LhTickCallback)(float delta_seconds, void* user_data);
+
+/**
+ * Key event callback.
+ * key_flags bitmask: bit 0 = is_down, bit 1 = Ctrl, bit 2 = Shift, bit 3 = Alt.
+ */
+typedef void (*LhKeyCallback)(int32_t virtual_key, int32_t key_flags, void* user_data);
+
+/**
+ * Host API table provided by native dwmapi.dll to Longhouse.Runtime.dll.
+ * All strings are UTF-8 null-terminated.
+ */
+typedef struct LhHostApi {
+    uint32_t struct_size;
+    uint32_t abi_version;
+
+    /* Logging */
+    void (*log)(int32_t level, const char* category, const char* message);
+
+    /* Module & AOB / Address Registry */
+    uintptr_t (*get_game_base_address)(void);
+    uintptr_t (*find_pattern)(const char* module_name, const char* ida_pattern);
+    int32_t (*register_address)(const char* name, uintptr_t address);
+    uintptr_t (*get_address)(const char* name);
+
+    /* UE5 Core Globals & Reflection */
+    void* (*get_gobjects)(void);
+    void* (*get_gnames)(void);
+    int32_t (*get_object_count)(void);
+    void* (*get_object_by_index)(int32_t index);
+    int32_t (*get_object_name)(void* uobject, char* buffer, int32_t buffer_size);
+    int32_t (*get_object_full_name)(void* uobject, char* buffer, int32_t buffer_size);
+    void* (*get_object_class)(void* uobject);
+    void* (*get_class_super)(void* uclass);
+    void* (*find_object)(const char* full_name);
+    void* (*find_class)(const char* class_name);
+    void* (*find_function)(void* uclass, const char* func_name);
+    int32_t (*fname_to_string)(uint64_t fname_raw, char* buffer, int32_t buffer_size);
+    uint64_t (*string_to_fname)(const char* name);
+    void (*process_event)(void* uobject, void* ufunction, void* params);
+
+    /* ProcessEvent UFunction Hooking */
+    int32_t (*register_ufunction_hook)(
+        const char* full_function_name,
+        int32_t phase,
+        int32_t priority,
+        LhProcessEventCallback callback,
+        void* user_data,
+        uint64_t* out_handle);
+    int32_t (*unregister_ufunction_hook)(uint64_t handle);
+
+    /* Native Function Hooking */
+    int32_t (*create_native_hook)(
+        uintptr_t target_address,
+        void* detour_fn,
+        void** out_trampoline,
+        uint64_t* out_handle);
+    int32_t (*enable_native_hook)(uint64_t handle);
+    int32_t (*disable_native_hook)(uint64_t handle);
+    int32_t (*remove_native_hook)(uint64_t handle);
+
+    /* In-Game Overlay (0.1.0) */
+    int32_t (*register_overlay_mod)(
+        const char* id,
+        const char* name,
+        const char* version,
+        const char* author);
+    void (*set_overlay_status)(const char* status_text);
+
+    /* Mod Configuration Menu Settings (0.1.0) */
+    int32_t (*register_mod_bool_setting)(
+        const char* mod_id,
+        const char* key,
+        const char* label,
+        int32_t default_value,
+        LhModBoolChangedCallback on_changed,
+        void* user_data);
+    int32_t (*register_mod_float_setting)(
+        const char* mod_id,
+        const char* key,
+        const char* label,
+        float default_value,
+        float min_value,
+        float max_value,
+        float step,
+        LhModFloatChangedCallback on_changed,
+        void* user_data);
+
+    /* FProperty, FText & GameThread Dispatcher (0.1.0) */
+    int32_t (*get_property_offset)(
+        void* ustruct,
+        const char* prop_name,
+        int32_t* out_offset,
+        int32_t* out_element_size);
+    int32_t (*read_object_property)(
+        void* uobject,
+        const char* prop_name,
+        void* out_buffer,
+        int32_t buffer_size);
+    int32_t (*write_object_property)(
+        void* uobject,
+        const char* prop_name,
+        const void* in_buffer,
+        int32_t buffer_size);
+    int32_t (*string_to_ftext)(
+        const char* utf8_text,
+        void* out_ftext_buffer,
+        int32_t buffer_size);
+    int32_t (*set_widget_text)(
+        void* text_block_or_widget,
+        const char* utf8_text);
+    int32_t (*enqueue_game_thread_task)(
+        LhGameThreadTaskCallback callback,
+        void* user_data);
+
+    /* Extended MCM Settings & String/FText Inspection (0.1.0) */
+    int32_t (*register_mod_string_setting)(
+        const char* mod_id,
+        const char* key,
+        const char* label,
+        const char* default_value,
+        int32_t is_password,
+        LhModStringChangedCallback on_changed,
+        void* user_data);
+    int32_t (*register_mod_dropdown_setting)(
+        const char* mod_id,
+        const char* key,
+        const char* label,
+        const char* options_pipe_delimited,
+        int32_t default_index,
+        LhModDropdownChangedCallback on_changed,
+        void* user_data);
+    int32_t (*ftext_to_string)(
+        const void* ftext_ptr,
+        char* out_utf8,
+        int32_t buffer_size);
+    int32_t (*get_widget_text)(
+        void* widget,
+        char* out_utf8,
+        int32_t buffer_size);
+    int32_t (*read_object_string_property)(
+        void* uobject,
+        const char* prop_name,
+        char* out_utf8,
+        int32_t buffer_size);
+
+    /* UMG Creation, TArray Inspection, Diagnostics & Metadata (0.1.0) */
+    void* (*create_widget)(
+        void* world_context,
+        void* widget_class,
+        void* owning_player);
+    void* (*add_child_to_panel)(
+        void* panel_widget,
+        void* child_widget);
+    int32_t (*get_array_property_count)(
+        void* uobject,
+        const char* prop_name);
+    void* (*get_array_property_element)(
+        void* uobject,
+        const char* prop_name,
+        int32_t index,
+        int32_t element_size);
+    int32_t (*register_mod_diagnostic)(
+        const char* mod_id,
+        const char* mod_name,
+        const char* version,
+        const char* status,
+        const char* error_message);
+    int32_t (*export_class_metadata)(
+        void* uclass,
+        char* out_json,
+        int32_t buffer_size);
+
+    /* TODO - Coop: get_net_mode, get_player_count, send_inband_chat_message */
+
+    /* Tick & Key Callbacks (0.1.0) */
+    int32_t (*register_tick_callback)(LhTickCallback callback, void* user_data);
+    int32_t (*register_key_callback)(LhKeyCallback callback, void* user_data);
+} LhHostApi;
+
+/**
+ * Managed entry point signatures resolved via hostfxr (UNMANAGEDCALLERSONLY_METHOD).
+ *
+ * Type:   Longhouse.Runtime.Bootstrap, Longhouse.Runtime
+ * Method: Initialize
+ */
+typedef int32_t (*LhManagedInitializeFn)(
+    const LhHostApi* host_api,
+    const char* game_root_dir,
+    const char* longhouse_dir);
+
+/**
+ * Type:   Longhouse.Runtime.Bootstrap, Longhouse.Runtime
+ * Method: Shutdown
+ */
+typedef void (*LhManagedShutdownFn)(void);
+
+#ifdef __cplusplus
+}
+
+static_assert(sizeof(LhHostApi) == 8 + 48 * sizeof(void*), "LhHostApi layout must have no unexpected padding on Win64");
+#endif

@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Longhouse.Butter</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Longhouse.Core\Longhouse.Core.csproj" />
+    <ProjectReference Include="..\Longhouse.UE5\Longhouse.UE5.csproj" />
+    <ProjectReference Include="..\Longhouse.Patching\Longhouse.Patching.csproj" />
+  </ItemGroup>
+</Project>

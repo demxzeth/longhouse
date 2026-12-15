@@ -1,0 +1,47 @@
+name: Longhouse CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  native:
+    name: Native C++20 Core (Win64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S native -B native/build -A x64 -DLONGHOUSE_BUILD_TESTS=ON
+
+      - name: Build native core and dwmapi proxy
+        run: cmake --build native/build --config Release
+
+      - name: Run C++ unit tests
+        run: ctest --test-dir native/build -C Release --output-on-failure
+
+  managed:
+    name: Managed .NET 8 SDK & Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore managed/Longhouse.sln
+
+      - name: Build solution
+        run: dotnet build managed/Longhouse.sln --configuration Release --no-restore
+
+      - name: Run managed tests
+        run: dotnet test managed/Longhouse.sln --configuration Release --no-build --verbosity normal

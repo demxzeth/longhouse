@@ -1,0 +1,11 @@
+{
+  "id": "longhouse.sample-mod",
+  "name": "Longhouse Sample Mod",
+  "version": "0.1.0",
+  "author": "Longhouse Contributors",
+  "description": "Demonstrates Longhouse mod lifecycle, Butter EventBus, JSON config, and UFunction/Managed hooks.",
+  "dependencies": [],
+  "entryAssembly": "Longhouse.SampleMod.dll",
+  "entryType": "Longhouse.SampleMod.SampleModEntry",
+  "loadPriority": 0
+}

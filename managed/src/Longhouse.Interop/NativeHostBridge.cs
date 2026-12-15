@@ -1,0 +1,865 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Longhouse.Interop;
+
+/// <summary>
+/// Safe managed wrapper over the native <see cref="LhHostApi"/> function table.
+/// </summary>
+public static unsafe class NativeHostBridge
+{
+    private static LhHostApi _hostApi;
+    private static volatile bool _initialized;
+    private static readonly ConcurrentDictionary<(string ModId, string Key), Action<bool>> _boolSettingCallbacks = new();
+    private static readonly ConcurrentDictionary<(string ModId, string Key), Action<float>> _floatSettingCallbacks = new();
+    private static readonly ConcurrentDictionary<(string ModId, string Key), Action<string>> _stringSettingCallbacks = new();
+    private static readonly ConcurrentDictionary<(string ModId, string Key), Action<int, string>> _dropdownSettingCallbacks = new();
+    private static readonly ConcurrentDictionary<nint, Action> _gameThreadTasks = new();
+    private static long _nextTaskToken;
+    private static Action<float>? _tickCallback;
+    private static Action<int, int>? _keyCallback;
+
+    public static bool IsInitialized => _initialized;
+
+    public static LhStatus Initialize(LhHostApi* hostApi)
+    {
+        if (hostApi == null)
+        {
+            return LhStatus.InvalidArg;
+        }
+
+        if (hostApi->StructSize != (uint)sizeof(LhHostApi))
+        {
+            return LhStatus.InvalidArg;
+        }
+
+        if (hostApi->AbiVersion != AbiConstants.Version)
+        {
+            return LhStatus.InvalidArg;
+        }
+
+        _hostApi = *hostApi;
+        _initialized = true;
+        return LhStatus.Ok;
+    }
+
+    public static void Reset()
+    {
+        _initialized = false;
+        _hostApi = default;
+        _boolSettingCallbacks.Clear();
+        _floatSettingCallbacks.Clear();
+        _stringSettingCallbacks.Clear();
+        _dropdownSettingCallbacks.Clear();
+        _gameThreadTasks.Clear();
+        _tickCallback = null;
+        _keyCallback = null;
+    }
+
+    public static void Log(LhLogLevel level, string category, string message)
+    {
+        if (!_initialized || _hostApi.Log == null)
+        {
+            return;
+        }
+
+        WithUtf8(category, pCat =>
+            WithUtf8(message, pMsg => _hostApi.Log((int)level, pCat, pMsg)));
+    }
+
+    public static nuint GetGameBaseAddress()
+        => _initialized && _hostApi.GetGameBaseAddress != null ? _hostApi.GetGameBaseAddress() : 0;
+
+    public static nuint FindPattern(string moduleName, string idaPattern)
+    {
+        if (!_initialized || _hostApi.FindPattern == null)
+        {
+            return 0;
+        }
+
+        nuint result = 0;
+        WithUtf8(moduleName, pMod =>
+            WithUtf8(idaPattern, pPat => result = _hostApi.FindPattern(pMod, pPat)));
+        return result;
+    }
+
+    public static LhStatus RegisterAddress(string name, nuint address)
+    {
+        if (!_initialized || _hostApi.RegisterAddress == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        WithUtf8(name, pName => status = _hostApi.RegisterAddress(pName, address));
+        return (LhStatus)status;
+    }
+
+    public static nuint GetAddress(string name)
+    {
+        if (!_initialized || _hostApi.GetAddress == null)
+        {
+            return 0;
+        }
+
+        nuint result = 0;
+        WithUtf8(name, pName => result = _hostApi.GetAddress(pName));
+        return result;
+    }
+
+    public static nint GetGObjects()
+        => _initialized && _hostApi.GetGObjects != null ? _hostApi.GetGObjects() : 0;
+
+    public static nint GetGNames()
+        => _initialized && _hostApi.GetGNames != null ? _hostApi.GetGNames() : 0;
+
+    public static int GetObjectCount()
+        => _initialized && _hostApi.GetObjectCount != null ? _hostApi.GetObjectCount() : 0;
+
+    public static nint GetObjectByIndex(int index)
+        => _initialized && _hostApi.GetObjectByIndex != null ? _hostApi.GetObjectByIndex(index) : 0;
+
+    public static string GetObjectName(nint uobject)
+    {
+        if (!_initialized || _hostApi.GetObjectName == null || uobject == 0)
+        {
+            return string.Empty;
+        }
+
+        return ReadUtf8Buffer((buf, len) => _hostApi.GetObjectName(uobject, buf, len));
+    }
+
+    public static string GetObjectFullName(nint uobject)
+    {
+        if (!_initialized || _hostApi.GetObjectFullName == null || uobject == 0)
+        {
+            return string.Empty;
+        }
+
+        return ReadUtf8Buffer((buf, len) => _hostApi.GetObjectFullName(uobject, buf, len), initialSize: 512);
+    }
+
+    public static nint GetObjectClass(nint uobject)
+        => _initialized && _hostApi.GetObjectClass != null && uobject != 0 ? _hostApi.GetObjectClass(uobject) : 0;
+
+    public static nint GetClassSuper(nint uclass)
+        => _initialized && _hostApi.GetClassSuper != null && uclass != 0 ? _hostApi.GetClassSuper(uclass) : 0;
+
+    public static nint FindObject(string fullName)
+    {
+        if (!_initialized || _hostApi.FindObject == null)
+        {
+            return 0;
+        }
+
+        nint result = 0;
+        WithUtf8(fullName, pName => result = _hostApi.FindObject(pName));
+        return result;
+    }
+
+    public static nint FindClass(string className)
+    {
+        if (!_initialized || _hostApi.FindClass == null)
+        {
+            return 0;
+        }
+
+        nint result = 0;
+        WithUtf8(className, pName => result = _hostApi.FindClass(pName));
+        return result;
+    }
+
+    public static nint FindFunction(nint uclass, string funcName)
+    {
+        if (!_initialized || _hostApi.FindFunction == null || uclass == 0)
+        {
+            return 0;
+        }
+
+        nint result = 0;
+        WithUtf8(funcName, pName => result = _hostApi.FindFunction(uclass, pName));
+        return result;
+    }
+
+    public static string FNameToString(ulong fnameRaw)
+    {
+        if (!_initialized || _hostApi.FNameToString == null)
+        {
+            return string.Empty;
+        }
+
+        return ReadUtf8Buffer((buf, len) => _hostApi.FNameToString(fnameRaw, buf, len));
+    }
+
+    public static ulong StringToFName(string name)
+    {
+        if (!_initialized || _hostApi.StringToFName == null)
+        {
+            return 0;
+        }
+
+        ulong result = 0;
+        WithUtf8(name, pName => result = _hostApi.StringToFName(pName));
+        return result;
+    }
+
+    public static void ProcessEvent(nint uobject, nint ufunction, nint @params)
+    {
+        if (_initialized && _hostApi.ProcessEvent != null && uobject != 0 && ufunction != 0)
+        {
+            _hostApi.ProcessEvent(uobject, ufunction, @params);
+        }
+    }
+
+    public static LhStatus RegisterUFunctionHook(
+        string fullFunctionName,
+        LhHookPhase phase,
+        int priority,
+        delegate* unmanaged[Cdecl]<nint, nint, nint, nint, int> callback,
+        nint userData,
+        out ulong handle)
+    {
+        handle = 0;
+        if (!_initialized || _hostApi.RegisterUFunctionHook == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        ulong localHandle = 0;
+        ulong* pHandle = &localHandle;
+        int status = 0;
+        WithUtf8(fullFunctionName, pName =>
+            status = _hostApi.RegisterUFunctionHook(pName, (int)phase, priority, callback, userData, pHandle));
+        handle = localHandle;
+        return (LhStatus)status;
+    }
+
+    public static LhStatus UnregisterUFunctionHook(ulong handle)
+    {
+        if (!_initialized || _hostApi.UnregisterUFunctionHook == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        return (LhStatus)_hostApi.UnregisterUFunctionHook(handle);
+    }
+
+    public static LhStatus CreateNativeHook(nuint targetAddress, nint detourFn, out nint trampoline, out ulong handle)
+    {
+        trampoline = 0;
+        handle = 0;
+        if (!_initialized || _hostApi.CreateNativeHook == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        nint localTrampoline = 0;
+        ulong localHandle = 0;
+        int status = _hostApi.CreateNativeHook(targetAddress, detourFn, &localTrampoline, &localHandle);
+        trampoline = localTrampoline;
+        handle = localHandle;
+        return (LhStatus)status;
+    }
+
+    public static LhStatus EnableNativeHook(ulong handle)
+        => _initialized && _hostApi.EnableNativeHook != null
+            ? (LhStatus)_hostApi.EnableNativeHook(handle)
+            : LhStatus.NotInitialized;
+
+    public static LhStatus DisableNativeHook(ulong handle)
+        => _initialized && _hostApi.DisableNativeHook != null
+            ? (LhStatus)_hostApi.DisableNativeHook(handle)
+            : LhStatus.NotInitialized;
+
+    public static LhStatus RemoveNativeHook(ulong handle)
+        => _initialized && _hostApi.RemoveNativeHook != null
+            ? (LhStatus)_hostApi.RemoveNativeHook(handle)
+            : LhStatus.NotInitialized;
+
+    public static LhStatus RegisterOverlayMod(string id, string name, string version, string? author = null)
+    {
+        if (!_initialized || _hostApi.RegisterOverlayMod == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        WithUtf8(id, pId =>
+            WithUtf8(name, pName =>
+                WithUtf8(version, pVer =>
+                    WithUtf8(author ?? string.Empty, pAuthor =>
+                        status = _hostApi.RegisterOverlayMod(pId, pName, pVer, pAuthor)))));
+        return (LhStatus)status;
+    }
+
+    public static void SetOverlayStatus(string statusText)
+    {
+        if (!_initialized || _hostApi.SetOverlayStatus == null)
+        {
+            return;
+        }
+
+        WithUtf8(statusText, pStatus => _hostApi.SetOverlayStatus(pStatus));
+    }
+
+    public static LhStatus RegisterModBoolSetting(
+        string modId,
+        string key,
+        string label,
+        bool defaultValue,
+        Action<bool>? onChanged = null)
+    {
+        if (onChanged != null)
+        {
+            _boolSettingCallbacks[(modId, key)] = onChanged;
+        }
+
+        if (!_initialized || _hostApi.RegisterModBoolSetting == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        delegate* unmanaged[Cdecl]<byte*, byte*, int, nint, void> cb = &OnNativeBoolSettingChanged;
+        WithUtf8(modId, pMod =>
+            WithUtf8(key, pKey =>
+                WithUtf8(label, pLabel =>
+                    status = _hostApi.RegisterModBoolSetting(pMod, pKey, pLabel, defaultValue ? 1 : 0, cb, 0))));
+        return (LhStatus)status;
+    }
+
+    public static LhStatus RegisterModFloatSetting(
+        string modId,
+        string key,
+        string label,
+        float defaultValue,
+        float minValue,
+        float maxValue,
+        float step,
+        Action<float>? onChanged = null)
+    {
+        if (onChanged != null)
+        {
+            _floatSettingCallbacks[(modId, key)] = onChanged;
+        }
+
+        if (!_initialized || _hostApi.RegisterModFloatSetting == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        delegate* unmanaged[Cdecl]<byte*, byte*, float, nint, void> cb = &OnNativeFloatSettingChanged;
+        WithUtf8(modId, pMod =>
+            WithUtf8(key, pKey =>
+                WithUtf8(label, pLabel =>
+                    status = _hostApi.RegisterModFloatSetting(pMod, pKey, pLabel, defaultValue, minValue, maxValue, step, cb, 0))));
+        return (LhStatus)status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeBoolSettingChanged(byte* modIdPtr, byte* keyPtr, int newValue, nint userData)
+    {
+        string? modId = Marshal.PtrToStringUTF8((nint)modIdPtr);
+        string? key = Marshal.PtrToStringUTF8((nint)keyPtr);
+        if (modId != null && key != null && _boolSettingCallbacks.TryGetValue((modId, key), out var cb))
+        {
+            try
+            {
+                cb(newValue != 0);
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeFloatSettingChanged(byte* modIdPtr, byte* keyPtr, float newValue, nint userData)
+    {
+        string? modId = Marshal.PtrToStringUTF8((nint)modIdPtr);
+        string? key = Marshal.PtrToStringUTF8((nint)keyPtr);
+        if (modId != null && key != null && _floatSettingCallbacks.TryGetValue((modId, key), out var cb))
+        {
+            try
+            {
+                cb(newValue);
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++
+            }
+        }
+    }
+
+    public static bool TryGetPropertyOffset(nint ustruct, string propName, out int offset, out int elementSize)
+    {
+        offset = 0;
+        elementSize = 0;
+        if (!_initialized || _hostApi.GetPropertyOffset == null || ustruct == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        int localOffset = 0;
+        int localSize = 0;
+        int* pOffset = &localOffset;
+        int* pSize = &localSize;
+        int status = (int)LhStatus.NotFound;
+        WithUtf8(propName, pName => status = _hostApi.GetPropertyOffset(ustruct, pName, pOffset, pSize));
+        offset = localOffset;
+        elementSize = localSize;
+        return status == (int)LhStatus.Ok;
+    }
+
+    public static bool ReadProperty<T>(nint uobject, string propName, out T value) where T : unmanaged
+    {
+        value = default;
+        if (!_initialized || _hostApi.ReadObjectProperty == null || uobject == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        T localValue = default;
+        T* pVal = &localValue;
+        int size = sizeof(T);
+        int status = (int)LhStatus.NotFound;
+        WithUtf8(propName, pName => status = _hostApi.ReadObjectProperty(uobject, pName, pVal, size));
+        if (status == (int)LhStatus.Ok)
+        {
+            value = localValue;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool WriteProperty<T>(nint uobject, string propName, T value) where T : unmanaged
+    {
+        if (!_initialized || _hostApi.WriteObjectProperty == null || uobject == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        T localValue = value;
+        T* pVal = &localValue;
+        int size = sizeof(T);
+        int status = (int)LhStatus.NotFound;
+        WithUtf8(propName, pName => status = _hostApi.WriteObjectProperty(uobject, pName, pVal, size));
+        return status == (int)LhStatus.Ok;
+    }
+
+    public static LhStatus StringToFText(string utf8Text, Span<byte> outFTextBuffer)
+    {
+        if (!_initialized || _hostApi.StringToFText == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        if (outFTextBuffer.IsEmpty)
+        {
+            return LhStatus.InvalidArg;
+        }
+
+        int status = (int)LhStatus.Internal;
+        int len = outFTextBuffer.Length;
+        fixed (byte* pOut = outFTextBuffer)
+        {
+            byte* capturedOut = pOut;
+            WithUtf8(utf8Text, pText => status = _hostApi.StringToFText(pText, capturedOut, len));
+        }
+
+        return (LhStatus)status;
+    }
+
+    public static LhStatus SetWidgetText(nint widgetPtr, string utf8Text)
+    {
+        if (!_initialized || _hostApi.SetWidgetText == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        if (widgetPtr == 0)
+        {
+            return LhStatus.InvalidArg;
+        }
+
+        int status = (int)LhStatus.Internal;
+        WithUtf8(utf8Text, pText => status = _hostApi.SetWidgetText(widgetPtr, pText));
+        return (LhStatus)status;
+    }
+
+    public static LhStatus EnqueueGameThreadTask(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (!_initialized || _hostApi.EnqueueGameThreadTask == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        nint token = (nint)Interlocked.Increment(ref _nextTaskToken);
+        _gameThreadTasks[token] = action;
+        int status = _hostApi.EnqueueGameThreadTask(&OnNativeGameThreadTask, token);
+        if (status != (int)LhStatus.Ok)
+        {
+            _gameThreadTasks.TryRemove(token, out _);
+        }
+
+        return (LhStatus)status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeGameThreadTask(nint userData)
+    {
+        if (_gameThreadTasks.TryRemove(userData, out var action))
+        {
+            try
+            {
+                action();
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++
+            }
+        }
+    }
+
+    public static LhStatus RegisterModStringSetting(
+        string modId,
+        string key,
+        string label,
+        string defaultValue,
+        bool isPassword = false,
+        Action<string>? onChanged = null)
+    {
+        if (onChanged != null)
+        {
+            _stringSettingCallbacks[(modId, key)] = onChanged;
+        }
+
+        if (!_initialized || _hostApi.RegisterModStringSetting == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        delegate* unmanaged[Cdecl]<byte*, byte*, byte*, nint, void> cb = &OnNativeStringSettingChanged;
+        WithUtf8(modId, pMod =>
+            WithUtf8(key, pKey =>
+                WithUtf8(label, pLabel =>
+                    WithUtf8(defaultValue, pDef =>
+                        status = _hostApi.RegisterModStringSetting(pMod, pKey, pLabel, pDef, isPassword ? 1 : 0, cb, 0)))));
+        return (LhStatus)status;
+    }
+
+    public static LhStatus RegisterModDropdownSetting(
+        string modId,
+        string key,
+        string label,
+        IReadOnlyList<string> options,
+        int defaultIndex,
+        Action<int, string>? onChanged = null)
+    {
+        if (onChanged != null)
+        {
+            _dropdownSettingCallbacks[(modId, key)] = onChanged;
+        }
+
+        if (!_initialized || _hostApi.RegisterModDropdownSetting == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        string joined = string.Join("|", options);
+        int status = 0;
+        delegate* unmanaged[Cdecl]<byte*, byte*, int, byte*, nint, void> cb = &OnNativeDropdownSettingChanged;
+        WithUtf8(modId, pMod =>
+            WithUtf8(key, pKey =>
+                WithUtf8(label, pLabel =>
+                    WithUtf8(joined, pOpts =>
+                        status = _hostApi.RegisterModDropdownSetting(pMod, pKey, pLabel, pOpts, defaultIndex, cb, 0)))));
+        return (LhStatus)status;
+    }
+
+    public static string? FTextToString(ReadOnlySpan<byte> ftextBytes)
+    {
+        if (!_initialized || _hostApi.FTextToString == null || ftextBytes.IsEmpty)
+        {
+            return null;
+        }
+
+        fixed (byte* pFText = ftextBytes)
+        {
+            void* capturedFText = pFText;
+            return ReadUtf8Buffer((buf, len) => _hostApi.FTextToString(capturedFText, buf, len), initialSize: 512);
+        }
+    }
+
+    public static string? GetWidgetText(nint widget)
+    {
+        if (!_initialized || _hostApi.GetWidgetText == null || widget == 0)
+        {
+            return null;
+        }
+
+        return ReadUtf8Buffer((buf, len) => _hostApi.GetWidgetText(widget, buf, len), initialSize: 512);
+    }
+
+    public static bool TryReadObjectStringProperty(nint uobject, string propName, out string value)
+    {
+        value = string.Empty;
+        if (!_initialized || _hostApi.ReadObjectStringProperty == null || uobject == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        bool ok = false;
+        string captured = string.Empty;
+        WithUtf8(propName, pName =>
+        {
+            byte* localBuf = stackalloc byte[512];
+            int len = _hostApi.ReadObjectStringProperty(uobject, pName, localBuf, 512);
+            if (len >= 0)
+            {
+                if (len < 511)
+                {
+                    captured = Encoding.UTF8.GetString(localBuf, len);
+                    ok = true;
+                }
+                else
+                {
+                    int largerSize = Math.Max(len + 1, 2048);
+                    byte[] heap = new byte[largerSize];
+                    fixed (byte* pHeap = heap)
+                    {
+                        int actual = _hostApi.ReadObjectStringProperty(uobject, pName, pHeap, largerSize);
+                        if (actual >= 0)
+                        {
+                            captured = Encoding.UTF8.GetString(pHeap, Math.Min(actual, largerSize - 1));
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        });
+
+        value = captured;
+        return ok;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeStringSettingChanged(byte* modIdPtr, byte* keyPtr, byte* newValuePtr, nint userData)
+    {
+        string? modId = Marshal.PtrToStringUTF8((nint)modIdPtr);
+        string? key = Marshal.PtrToStringUTF8((nint)keyPtr);
+        string newValue = Marshal.PtrToStringUTF8((nint)newValuePtr) ?? string.Empty;
+        if (modId != null && key != null && _stringSettingCallbacks.TryGetValue((modId, key), out var cb))
+        {
+            try
+            {
+                cb(newValue);
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeDropdownSettingChanged(byte* modIdPtr, byte* keyPtr, int newIndex, byte* newOptionPtr, nint userData)
+    {
+        string? modId = Marshal.PtrToStringUTF8((nint)modIdPtr);
+        string? key = Marshal.PtrToStringUTF8((nint)keyPtr);
+        string newOption = Marshal.PtrToStringUTF8((nint)newOptionPtr) ?? string.Empty;
+        if (modId != null && key != null && _dropdownSettingCallbacks.TryGetValue((modId, key), out var cb))
+        {
+            try
+            {
+                cb(newIndex, newOption);
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++
+            }
+        }
+    }
+
+    public static nint CreateWidget(nint worldContext, nint widgetClass, nint owningPlayer = 0)
+        => _initialized && _hostApi.CreateWidget != null && worldContext != 0 && widgetClass != 0
+            ? _hostApi.CreateWidget(worldContext, widgetClass, owningPlayer)
+            : 0;
+
+    public static nint AddChildToPanel(nint panelWidget, nint childWidget)
+        => _initialized && _hostApi.AddChildToPanel != null && panelWidget != 0 && childWidget != 0
+            ? _hostApi.AddChildToPanel(panelWidget, childWidget)
+            : 0;
+
+    public static int GetArrayPropertyCount(nint uobject, string propName)
+    {
+        if (!_initialized || _hostApi.GetArrayPropertyCount == null || uobject == 0 || string.IsNullOrWhiteSpace(propName))
+        {
+            return -1;
+        }
+
+        int count = -1;
+        WithUtf8(propName, pName => count = _hostApi.GetArrayPropertyCount(uobject, pName));
+        return count;
+    }
+
+    public static nint GetArrayPropertyElement(nint uobject, string propName, int index, int elementSize = 8)
+    {
+        if (!_initialized || _hostApi.GetArrayPropertyElement == null || uobject == 0 || string.IsNullOrWhiteSpace(propName) || index < 0)
+        {
+            return 0;
+        }
+
+        nint result = 0;
+        WithUtf8(propName, pName => result = _hostApi.GetArrayPropertyElement(uobject, pName, index, elementSize));
+        return result;
+    }
+
+    public static LhStatus RegisterModDiagnostic(
+        string modId,
+        string modName,
+        string version,
+        string statusText,
+        string? errorMessage = null)
+    {
+        if (!_initialized || _hostApi.RegisterModDiagnostic == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        WithUtf8(modId, pId =>
+            WithUtf8(modName, pName =>
+                WithUtf8(version, pVer =>
+                    WithUtf8(statusText, pStatus =>
+                        WithUtf8(errorMessage ?? string.Empty, pErr =>
+                            status = _hostApi.RegisterModDiagnostic(pId, pName, pVer, pStatus, pErr))))));
+        return (LhStatus)status;
+    }
+
+    public static string? ExportClassMetadata(nint uclass)
+    {
+        if (!_initialized || _hostApi.ExportClassMetadata == null || uclass == 0)
+        {
+            return null;
+        }
+
+        return ReadUtf8Buffer((buf, len) => _hostApi.ExportClassMetadata(uclass, buf, len), initialSize: 4096);
+    }
+
+    // TODO - Coop: GetNetMode, GetPlayerCount, SendInBandChatMessage will be added when Co-Op support is implemented.
+
+    public static LhStatus RegisterTickCallback(Action<float> callback)
+    {
+        _tickCallback = callback ?? throw new ArgumentNullException(nameof(callback));
+        if (!_initialized || _hostApi.RegisterTickCallback == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        return (LhStatus)_hostApi.RegisterTickCallback(&OnNativeTick, 0);
+    }
+
+    public static LhStatus RegisterKeyCallback(Action<int, int> callback)
+    {
+        _keyCallback = callback ?? throw new ArgumentNullException(nameof(callback));
+        if (!_initialized || _hostApi.RegisterKeyCallback == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        return (LhStatus)_hostApi.RegisterKeyCallback(&OnNativeKey, 0);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeTick(float deltaSeconds, nint userData)
+    {
+        try
+        {
+            _tickCallback?.Invoke(deltaSeconds);
+        }
+        catch
+        {
+            // Prevent managed exceptions from unwinding into native C++
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeKey(int virtualKey, int keyFlags, nint userData)
+    {
+        try
+        {
+            _keyCallback?.Invoke(virtualKey, keyFlags);
+        }
+        catch
+        {
+            // Prevent managed exceptions from unwinding into native C++
+        }
+    }
+
+    private delegate void Utf8Action(byte* ptr);
+
+    private static void WithUtf8(string? value, Utf8Action action)
+    {
+        if (value is null)
+        {
+            action(null);
+            return;
+        }
+
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length) + 1;
+        if (maxBytes <= 512)
+        {
+            byte* buf = stackalloc byte[maxBytes];
+            int written = Encoding.UTF8.GetBytes(value.AsSpan(), new Span<byte>(buf, maxBytes - 1));
+            buf[written] = 0;
+            action(buf);
+        }
+        else
+        {
+            nint ptr = Marshal.StringToCoTaskMemUTF8(value);
+            try
+            {
+                action((byte*)ptr);
+            }
+            finally
+            {
+                Marshal.ZeroFreeCoTaskMemUTF8(ptr);
+            }
+        }
+    }
+
+    private delegate int Utf8FillDelegate(byte* buffer, int bufferSize);
+
+    private static string ReadUtf8Buffer(Utf8FillDelegate filler, int initialSize = 256)
+    {
+        byte* buf = stackalloc byte[initialSize];
+        int written = filler(buf, initialSize);
+        if (written <= 0)
+        {
+            return string.Empty;
+        }
+
+        // Native writers null-terminate and clamp to buffer_size - 1, so written == initialSize - 1 may be truncated.
+        if (written < initialSize - 1)
+        {
+            return Encoding.UTF8.GetString(buf, written);
+        }
+
+        int largerSize = Math.Max(written + 1, initialSize * 4);
+        byte[] heap = new byte[largerSize];
+        fixed (byte* pHeap = heap)
+        {
+            int actual = filler(pHeap, largerSize);
+            return actual > 0 ? Encoding.UTF8.GetString(pHeap, Math.Min(actual, largerSize - 1)) : string.Empty;
+        }
+    }
+}

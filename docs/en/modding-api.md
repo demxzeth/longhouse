@@ -1,0 +1,241 @@
+# Longhouse Modding API Reference
+
+This reference covers the managed APIs exposed by `Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, and `Longhouse.UE5` for **Medieval Dynasty** (UE 4.27 / UE5).
+
+---
+
+## 1. `Longhouse.Core` — Lifecycle, Logging, Config & Dependencies
+
+### `IMod` & `ModBase`
+Mods implement `IMod` or inherit from `ModBase`, which provides `Context`, `Logger`, and `Config`:
+
+```csharp
+public interface IMod
+{
+    void OnLoad(IModContext context);     // Called after assembly load; load config here
+    void OnInitialize();                  // Called after all mods load; subscribe to services/hooks
+    void OnTick(float deltaSeconds);      // Called per frame tick
+    void OnUnload();                      // Called on shutdown; dispose hooks/subscriptions
+}
+```
+
+`IModContext` exposes:
+- `Manifest` (`ModManifest`) — parsed `mod.json`
+- `Logger` (`ILogger`) — `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` (writes to `longhouse_native.log`)
+- `Config` (`IConfigService`) — `Load<T>(fileName = "config.json")` and `Save<T>(config, fileName = "config.json")` inside `ModDirectory`
+- `ModDirectory` / `LonghouseDirectory` (`string`)
+- `Services` (`IServiceProvider`) — resolves `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `IModSettingsService`, and `UFunctionHookRegistry`
+
+### Dependency Resolution & Fault-Tolerant Diagnostics
+`ModDependencyResolver` performs a topological sort over `mod.json` `dependencies` (detecting missing required dependencies and cycles) and uses `loadPriority` as a deterministic tie-breaker.
+
+`ModLoader` is **fault-tolerant**: if one mod has a missing dependency, dependency cycle, or load exception, `ModLoader` records a `ModLoadDiagnostic` (`ModLoadStatus`: `Loaded`, `MissingDependency`, `CycleDetected`, `Failed`) and continues loading remaining healthy mods. Diagnostics are forwarded to the UMG Mods menu (`[!]` prefix + error details).
+
+---
+
+## 2. `Longhouse.Patching` — Two-Level Hooking
+
+### UE4.27 / UE5 `UFunction` Hooks (`ProcessEvent`)
+Use `[UFunctionHook]` or `UFunctionHookRegistry` to intercept Blueprint/UE `UFunction` calls. `HookManager` normalizes `:` and `.` separators automatically, so both `...UI_Dialogue_C:InitDialogue` and `...UI_Dialogue_C.InitDialogue` match identically.
+> **Note:** `Prefix` and `Postfix` phases are wired natively through `ProcessEvent`; `Finalizer` is supported only in managed/test dispatch (`NotSupportedException` is thrown if registered natively).
+
+```csharp
+using Longhouse.Patching;
+
+// Declarative attribute style:
+[UFunctionHook(
+    "Function /Game/Blueprints/Player/BP_PlayerCharacter.BP_PlayerCharacter_C:ReceiveBeginPlay",
+    UFunctionHookPhase.Postfix,
+    priority: 0)]
+public static void OnPlayerBeginPlay(UFunctionHookContext ctx)
+{
+    // In Prefix hooks, set ctx.SkipOriginal = true to prevent the original ProcessEvent call.
+}
+```
+
+Or register dynamically in `OnInitialize()` (returns `IDisposable` for clean unload):
+```csharp
+if (Context.Services.GetService(typeof(UFunctionHookRegistry)) is UFunctionHookRegistry hooks)
+{
+    _ufuncHook = hooks.Register(
+        Context.Manifest.Id,
+        "Function /Game/Blueprints/Player/BP_PlayerCharacter.BP_PlayerCharacter_C:ReceiveBeginPlay",
+        UFunctionHookPhase.Postfix,
+        ctx => Logger.Debug($"Player BeginPlay observed on UObject 0x{ctx.UObject:X}"));
+}
+```
+
+### Native Address Hooks (`NativeHookHandle`)
+For detours at raw native addresses (found via `NativeHostBridge.FindPattern`):
+```csharp
+var status = NativeHookHandle.Create(targetAddress, detourFnPtr, out var hook);
+hook?.Enable();
+```
+
+### Managed-to-Managed Patching (`[ManagedPatch]` + `IManagedPatchBackend`)
+`ManagedPatchRegistry` ships with a clean, zero-dependency in-process patch registry (no third-party managed DLLs) and an extensible `IManagedPatchBackend` interface:
+- Declarative `[ManagedPatch(typeof(TargetType), "MethodName")]` with `[ManagedPrefix]`, `[ManagedPostfix]`, and `[ManagedFinalizer]`.
+- Programmatic `RegisterPrefix(...)`, `RegisterPostfix(...)`, `RegisterFinalizer(...)`, `UnpatchOwner(ownerId)` (which invokes `IManagedPatchBackend.RemovePatches`), and `Invoke(...)` / custom `IManagedPatchBackend` integration.
+
+---
+
+## 3. `Longhouse.Butter` — Shared Services
+
+### `IEventBus` & `IGameLifecycleService`
+Publish and subscribe to typed events with optional priority and cancellation (`ICancellableEvent`):
+
+```csharp
+if (Context.Services.GetService(typeof(IEventBus)) is IEventBus eventBus)
+{
+    _seasonSub = eventBus.Subscribe<SeasonChangedEvent>(evt =>
+    {
+        Logger.Info($"Season changed: {evt.PreviousSeason} -> {evt.NewSeason} (Year {evt.Year})");
+    }, priority: 0);
+}
+```
+
+Built-in lifecycle events in `Longhouse.Butter` (`GameInitializedEvent` and `GameTickEvent` are wired natively via `Bootstrap` / ~60 Hz native tick; `SeasonChangedEvent`, `DayChangedEvent`, `SaveLoadedEvent`, `SaveSavingEvent`, and `PlayerSpawnedEvent` are event contracts ready for game-specific `UFunction` hooks):
+- `GameInitializedEvent(string GameVersion)`
+- `GameTickEvent(float DeltaSeconds)`
+- `SaveLoadedEvent(string SaveSlotName)`
+- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent`)
+- `SeasonChangedEvent(Season PreviousSeason, Season NewSeason, int Year)`
+- `DayChangedEvent(int NewDay, Season CurrentSeason, int Year)`
+- `PlayerSpawnedEvent(nint PlayerControllerPtr, nint PawnPtr)`
+
+### `IModPersistenceService`
+Store per-mod, per-save-slot JSON data under `Longhouse/SaveData/`:
+```csharp
+persistence.Save(Context.Manifest.Id, "slot1", mySaveData);
+var loaded = persistence.Load<MySaveData>(Context.Manifest.Id, "slot1");
+```
+
+### `ILocalizationService`
+Load JSON localization tables and format localized strings:
+```csharp
+localization.RegisterString("en", "greeting", "Welcome, {0}!");
+string text = localization.Get("greeting", playerName);
+```
+
+### `IHotkeyService`
+Register virtual-key hotkeys with `KeyModifiers` (`None`, `Shift`, `Control`, `Alt`):
+```csharp
+_hotkey = hotkeys.Register("my-mod.toggle", 0x77 /* VK_F8 */, KeyModifiers.Control, () => { /* ... */ });
+```
+
+### `IGameThreadDispatcher` — Game Thread Marshaling
+Safely marshal work from background threads (`Task`, `HttpClient`, timers) onto the UE4 Game Thread:
+```csharp
+if (Context.Services.GetService(typeof(IGameThreadDispatcher)) is IGameThreadDispatcher dispatcher)
+{
+    dispatcher.Enqueue(() => dialogue.InvokeWithFText("SetNPCText", replyText));
+    // Or await async:
+    // await dispatcher.InvokeAsync(() => UObject.TotalObjectCount);
+}
+```
+
+### `IModSettingsService` — Vanilla UMG Mod Configuration Menu (MCM)
+Register **Checkbox (`bool`)**, **Slider (`float`)**, **String (`string`, with optional `isPassword` masking)**, and **Dropdown (`IReadOnlyList<string>`)** settings that automatically appear in Medieval Dynasty's in-game **«Моды»** menu (`UI_OptionsVerticalMenu_C`):
+
+```csharp
+if (Context.Services.GetService(typeof(IModSettingsService)) is IModSettingsService settings)
+{
+    settings.RegisterBool(
+        Context.Manifest.Id,
+        "EnableSeasonGreeting",
+        "Season change greeting",
+        _config.EnableSeasonGreeting,
+        newValue =>
+        {
+            _config.EnableSeasonGreeting = newValue;
+            Config.Save(_config);
+            Logger.Info($"EnableSeasonGreeting updated to {newValue}");
+        });
+
+    settings.RegisterFloat(
+        Context.Manifest.Id,
+        "StaminaMultiplier",
+        "Stamina multiplier",
+        _config.StaminaMultiplier,
+        min: 0.5f,
+        max: 3.0f,
+        step: 0.1f,
+        newValue =>
+        {
+            _config.StaminaMultiplier = newValue;
+            Config.Save(_config);
+            Logger.Info($"StaminaMultiplier updated to {newValue:F1}");
+        });
+
+    settings.RegisterDropdown(
+        Context.Manifest.Id,
+        "Provider",
+        "LLM Provider",
+        new[] { "Ollama", "OpenAI", "DeepSeek" },
+        defaultIndex: 0,
+        (idx, option) => Logger.Info($"Selected provider [{idx}]: {option}"));
+
+    settings.RegisterString(
+        Context.Manifest.Id,
+        "ApiKey",
+        "API Key",
+        "",
+        newValue => Logger.Info("API key updated."),
+        isPassword: true);
+
+    // Reset all settings for this mod to their registered defaults (also triggered by "По умолчанию" in UMG):
+    // settings.ResetToDefaults(Context.Manifest.Id);
+}
+```
+
+---
+
+## 4. `Longhouse.UE5` — UE 4.27 / UE5 Reflection & Vanilla UMG
+
+`Longhouse.UE5` wraps the native `GObjects` (`FUObjectArray`) and `FNamePool` globals:
+
+```csharp
+int count = UObject.TotalObjectCount;
+UObject? obj = UObject.Find("/Game/Blueprints/UI/MainMenu/UI_MainMenu.Default__UI_MainMenu_C");
+UClass? cls = UClass.Find("UI_MainMenu_C");
+UFunction? fn = cls?.FindFunction("Construct");
+
+// Read/write FProperty values, strings, TArray elements, & invoke UMG/Blueprint FText functions:
+if (obj != null && obj.TryGetProperty<int>("Affection", out int affection))
+{
+    obj.TrySetProperty("Affection", affection + 1);
+}
+if (obj != null && obj.TryGetStringProperty("SpeakerName", out string speaker))
+{
+    Logger.Info($"Speaker: {speaker}");
+}
+UObject? child = obj?.GetObjectProperty("Main");
+string? currentText = child?.GetWidgetText();
+obj?.InvokeNoParams("MakeActive");
+obj?.InvokeWithFText("SetNPCText", "Hello, traveler!");
+child?.SetWidgetText("Updated label");
+
+// TArray<UObject*> inspection & dynamic UMG widget creation:
+IReadOnlyList<UObject> children = child?.GetObjectArray("Slots") ?? Array.Empty<UObject>();
+UClass? replyCls = UClass.Find("UI_Reply_C");
+if (obj != null && child != null && replyCls != null)
+{
+    UObject? newWidget = UObject.CreateWidget(obj, replyCls);
+    if (newWidget != null)
+    {
+        UObject? panelSlot = child.AddChild(newWidget);
+    }
+}
+string? classJson = cls?.ExportMetadataJson();
+// Convert a raw 24-byte FText buffer from ProcessEvent params:
+// string? decoded = UObject.FTextToString(ftextBytes);
+```
+
+- **`SdkDumper` & `Longhouse.SdkGen` CLI**: Inspects `umg_dump.txt` or live `UClass.ExportMetadataJson()` to generate strongly-typed C# wrapper classes (`Longhouse.SDK.MedievalDynasty`):
+  ```powershell
+  dotnet run --project managed/tools/Longhouse.SdkGen -- --input Longhouse/Logs/umg_dump.txt --output generated_sdk --filter UI_
+  ```
+- **Vanilla UMG Integration**: Longhouse anchors the **«Моды»** button (`UI_MenuButton_C`) above `UI_SocialPanel` (`SocialMediaButtonsBox` `UCanvasPanelSlot`) in `UI_MainMenu_C`, and opens `UI_OptionsVerticalMenu_C` (left `Main` `VerticalBox` = mods list, right `GameSettingsPanel` `ScrollBox` = `UI_HorizontalOptionButton_Checkbox_C` & `UI_HorizontalOptionButton_Slider_C`).
+- **LLM / AI NPC Dialogue Guide**: See [Building an LLM / AI NPC Dialogue Mod](llm-npc-mod-guide.md) for a complete walkthrough using `IGameThreadDispatcher`, `UObject` helpers, and `UI_Dialogue_C`.
+
+<!-- TODO - Coop: Co-Op multiplayer networking is planned for a future release. -->

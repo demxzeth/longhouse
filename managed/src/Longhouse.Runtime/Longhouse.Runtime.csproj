@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RootNamespace>Longhouse.Runtime</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Longhouse.Interop\Longhouse.Interop.csproj" />
+    <ProjectReference Include="..\Longhouse.Core\Longhouse.Core.csproj" />
+    <ProjectReference Include="..\Longhouse.Patching\Longhouse.Patching.csproj" />
+    <ProjectReference Include="..\Longhouse.Butter\Longhouse.Butter.csproj" />
+    <ProjectReference Include="..\Longhouse.UE5\Longhouse.UE5.csproj" />
+  </ItemGroup>
+</Project>

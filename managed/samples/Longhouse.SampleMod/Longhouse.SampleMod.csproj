@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Longhouse.SampleMod</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Longhouse.Core\Longhouse.Core.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Patching\Longhouse.Patching.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.Butter\Longhouse.Butter.csproj" />
+    <ProjectReference Include="..\..\src\Longhouse.UE5\Longhouse.UE5.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="mod.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>
