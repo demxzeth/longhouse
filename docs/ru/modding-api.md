@@ -287,19 +287,31 @@ string? classJson = cls?.ExportMetadataJson(includeSuper: true);
 
 | Интерфейс сервиса | Основные возможности |
 |---|---|
-| `IPlayerService` | `GetPlayerCharacter()` (находит `BP_PlayerCharacter_C`, игнорируя `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)`, `AdjustStat(PlayerStatKind, float)`, событие `PlayerDamaged` |
+| `IPlayerService` | `GetPlayerCharacter()` (находит `BP_PlayerCharacter_C`, игнорируя `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)` (через `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`), `AdjustStat(PlayerStatKind, float)` (на `BP_CharacterStatsComponent` в шкале `0.0..1.0`), событие `PlayerDamaged` |
 | `IItemCatalogService` | Каталог `DT_Items`: `GetAllItems()`, `FindByRowName()`, `FindByNameOrAlias()`, `RegisterAlias()`, `RegisterItem()`, `RefreshFromDataTable()` |
-| `IInventoryService` | `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
+| `IInventoryService` | Работает с `BP_PlayerCharacter_C.InventoryComponent` через `UFunctionCall` (`AddItemToInventory_BPI`, `RemoveItemFromInventory_ForTransfer`; монеты — `FName("Coin")` с fallback `"Coins"`): `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
 | `ITradeService` | `OpenTradeWindow(merchantActorPtr)`, одноразовый `IDisposable` модификатор `SetTemporaryPriceModifier(buyMult, sellMult, merchantActorPtr)`, `GetEffectivePriceModifier()`, событие `TransactionCompleted` |
 | `INpcService` | Стабильный `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()`, `GetFromActor()`, `FindByPersistentId()`, `FindNearbyNpcs()`, `SetAffection()`, `SetMood()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, событие `GiftGivenToNpc` |
 | `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` |
 | `INpcCombatSupportService` | `FindHostilesInRadius()`, `TryCommandNativeAttack()`, `ApplyCompanionStrike()` (вызывает `UGameplayStatics::ApplyDamage` через `UFunctionCall`), событие `HostileKilledNearby` |
 | `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()`, `StopActiveEmote()` |
-| `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()`, `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
-| `IDialogueUiService` | `RegisterCustomTopOption()` (возвращает `IDisposable`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()`, `TriggerVanillaReply()`, `ShowHudToast()` |
+| `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()` (`DynastyReputation` — строго `int32` / `int`, смещение `784`, никогда не `float`), `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
+| `IDialogueUiService` | `RegisterCustomTopOption()` (возвращает `IDisposable`, Prefix-хук на `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` с `SkipOriginal = true` без смещения ванильных индексов `0..N-1`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()` (разрешает `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`), `TriggerVanillaReply()`, `ShowHudToast()` |
 | `IWorldSpeechBubbleService` | `ShowBubbleAboveNpc(npcActorPtr, text, durationSeconds)` |
 | `IWorldEnvironmentService` | `GetDateTime()` (`GameDateTime` с `TimeOfDayLabel`), `GetWeather()` (`WeatherSnapshot`) |
 | `ICrimeService` | Событие `CrimeCommitted`, `ReportCrime(CrimeEvent)` |
+
+### Верифицированные детали UE 4.27 (Medieval Dynasty)
+
+При работе с `Longhouse.Game` и прямом использовании `UObject` / `UFunctionCall` учитывайте следующие проверенные на живой игре детали UE 4.27:
+
+1. **`VillageService` (`DynastyReputation`):** свойство имеет тип строго **`int32`** (`int`, смещение `784`), никогда не `float`.
+2. **`InventoryService` (`BP_PlayerCharacter_C.InventoryComponent`):** операции выполняются через `UFunctionCall`:
+   - `AddItemToInventory_BPI` вызывается с `PassCondition=1`, `UpdateInventory=1`, `CountAsPickUp=1`;
+   - `RemoveItemFromInventory_ForTransfer` вызывается с `ItemName`, `UpdateInventory=1`;
+   - монеты адресуются через `FName("Coin")` с fallback `"Coins"`.
+3. **`PlayerService` (`BP_CharacterStatsComponent`):** витальные параметры (`health`, `water`, `Food`, `Stamina`, `Dirtiness`, `Poison`, `Cold`, `Overheating`, `IsInjured`, `IsSick`) читаются и записываются на дочернем компоненте `BP_CharacterStatsComponent` с сохранением нормализованной шкалы **`0.0..1.0`**. Навыки обновляются вызовом `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`.
+4. **`DialogueUiService` (`UI_Dialogue_C` / `UI_Reply_C`):** контейнер реплик разрешается в порядке `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`. Клики по пользовательским верхним опциям перехватываются Prefix-хуком на `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` (`SkipOriginal = true`), не сдвигая ванильные индексы ответов `0..N-1`.
 
 ```csharp
 using Longhouse.Game;

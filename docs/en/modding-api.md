@@ -287,19 +287,31 @@ string? classJson = cls?.ExportMetadataJson(includeSuper: true);
 
 | Service Interface | Key Capabilities |
 |---|---|
-| `IPlayerService` | `GetPlayerCharacter()` (resolves `BP_PlayerCharacter_C`, explicitly ignores `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)`, `AdjustStat(PlayerStatKind, float)`, `PlayerDamaged` event |
+| `IPlayerService` | `GetPlayerCharacter()` (resolves `BP_PlayerCharacter_C`, explicitly ignores `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)` (via `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`), `AdjustStat(PlayerStatKind, float)` (on `BP_CharacterStatsComponent`, preserving normalized `0.0..1.0` scale), `PlayerDamaged` event |
 | `IItemCatalogService` | `DT_Items` catalog lookup via `GetAllItems()`, `FindByRowName()`, `FindByNameOrAlias()`, `RegisterAlias()`, `RegisterItem()`, `RefreshFromDataTable()` |
-| `IInventoryService` | `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
+| `IInventoryService` | Operates on `BP_PlayerCharacter_C.InventoryComponent` via `UFunctionCall` (`AddItemToInventory_BPI`, `RemoveItemFromInventory_ForTransfer`; coins use `FName("Coin")` with fallback `"Coins"`): `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
 | `ITradeService` | `OpenTradeWindow(merchantActorPtr)`, disposable `SetTemporaryPriceModifier(buyMult, sellMult, merchantActorPtr)`, `GetEffectivePriceModifier()`, `TransactionCompleted` event |
 | `INpcService` | Deterministic `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()`, `GetFromActor()`, `FindByPersistentId()`, `FindNearbyNpcs()`, `SetAffection()`, `SetMood()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, `GiftGivenToNpc` event |
 | `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` |
 | `INpcCombatSupportService` | `FindHostilesInRadius()`, `TryCommandNativeAttack()`, `ApplyCompanionStrike()` (invokes `UGameplayStatics::ApplyDamage` via `UFunctionCall`), `HostileKilledNearby` event |
 | `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()`, `StopActiveEmote()` |
-| `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()`, `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
-| `IDialogueUiService` | `RegisterCustomTopOption()` (returns `IDisposable`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()`, `TriggerVanillaReply()`, `ShowHudToast()` |
+| `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()` (`DynastyReputation` is strictly `int32` / `int`, offset `784`, never `float`), `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
+| `IDialogueUiService` | `RegisterCustomTopOption()` (returns `IDisposable`, Prefix hook on `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` with `SkipOriginal = true` without shifting vanilla reply indices `0..N-1`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()` (resolves `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`), `TriggerVanillaReply()`, `ShowHudToast()` |
 | `IWorldSpeechBubbleService` | `ShowBubbleAboveNpc(npcActorPtr, text, durationSeconds)` |
 | `IWorldEnvironmentService` | `GetDateTime()` (`GameDateTime` with `TimeOfDayLabel`), `GetWeather()` (`WeatherSnapshot`) |
 | `ICrimeService` | `CrimeCommitted` event, `ReportCrime(CrimeEvent)` |
+
+### Verified UE 4.27 Live Details (Medieval Dynasty)
+
+When using `Longhouse.Game` or calling UE 4.27 reflection APIs directly, note these live-verified game behaviors:
+
+1. **`VillageService` (`DynastyReputation`):** strictly **`int32`** (`int`, offset `784`), never `float`.
+2. **`InventoryService` (`BP_PlayerCharacter_C.InventoryComponent`):** invokes inventory functions via `UFunctionCall`:
+   - `AddItemToInventory_BPI` with `PassCondition=1`, `UpdateInventory=1`, `CountAsPickUp=1`;
+   - `RemoveItemFromInventory_ForTransfer` with `ItemName`, `UpdateInventory=1`;
+   - coins are `FName("Coin")` with fallback `"Coins"`.
+3. **`PlayerService` (`BP_CharacterStatsComponent`):** reads and writes vitals/status properties on child component `BP_CharacterStatsComponent` (`health`, `water`, `Food`, `Stamina`, `Dirtiness`, `Poison`, `Cold`, `Overheating`, `IsInjured`, `IsSick`) while preserving the normalized **`0.0..1.0`** scale, and updates skills via `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`.
+4. **`DialogueUiService` (`UI_Dialogue_C` / `UI_Reply_C`):** resolves the reply container as `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox` and intercepts custom top-option clicks via a Prefix hook on `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` (`SkipOriginal = true`) without shifting vanilla reply indices `0..N-1`.
 
 ```csharp
 using Longhouse.Game;
