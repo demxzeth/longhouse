@@ -31,7 +31,9 @@ public enum PlayerStatKind
     Temperature = 4,
     Poison = 5,
     Alcohol = 6,
-    Dirtiness = 7
+    Dirtiness = 7,
+    Cold = 8,
+    Overheating = 9
 }
 
 /// <summary>
@@ -105,17 +107,26 @@ public sealed class PlayerService : IPlayerService, IDisposable
             [PlayerSkillType.Production] = "ProductionSkill"
         };
 
-    private static readonly IReadOnlyDictionary<PlayerStatKind, (string PropName, float Min, float Max)> StatSpecs =
-        new Dictionary<PlayerStatKind, (string, float, float)>
+    private readonly record struct StatSpec(
+        string PrimaryProp,
+        string? FallbackProp,
+        float Min,
+        float DefaultMax,
+        bool IsNormalized);
+
+    private static readonly IReadOnlyDictionary<PlayerStatKind, StatSpec> StatSpecs =
+        new Dictionary<PlayerStatKind, StatSpec>
         {
-            [PlayerStatKind.Health] = ("Health", 0f, 100f),
-            [PlayerStatKind.Stamina] = ("Stamina", 0f, 100f),
-            [PlayerStatKind.Food] = ("Food", 0f, 100f),
-            [PlayerStatKind.Water] = ("Water", 0f, 100f),
-            [PlayerStatKind.Temperature] = ("Temperature", -40f, 60f),
-            [PlayerStatKind.Poison] = ("Poison", 0f, 100f),
-            [PlayerStatKind.Alcohol] = ("Alcohol", 0f, 100f),
-            [PlayerStatKind.Dirtiness] = ("Dirtiness", 0f, 100f)
+            [PlayerStatKind.Health] = new("health", "Health", 0f, 1.0f, true),
+            [PlayerStatKind.Stamina] = new("Stamina", "stamina", 0f, 1.0f, true),
+            [PlayerStatKind.Food] = new("Food", "food", 0f, 1.0f, true),
+            [PlayerStatKind.Water] = new("water", "Water", 0f, 1.0f, true),
+            [PlayerStatKind.Temperature] = new("Temperature", null, -40f, 60f, false),
+            [PlayerStatKind.Poison] = new("Poison", "poison", 0f, 1.0f, true),
+            [PlayerStatKind.Alcohol] = new("Alcohol", "alcohol", 0f, 1.0f, true),
+            [PlayerStatKind.Dirtiness] = new("Dirtiness", "dirtiness", 0f, 1.0f, true),
+            [PlayerStatKind.Cold] = new("Cold", null, 0f, 1.0f, true),
+            [PlayerStatKind.Overheating] = new("Overheating", null, 0f, 1.0f, true)
         };
 
     private readonly IEventBus? _eventBus;
@@ -155,23 +166,24 @@ public sealed class PlayerService : IPlayerService, IDisposable
             : player.GetName();
         var location = GameObjectResolver.GetActorLocation(player);
 
-        float health = ReadFloat(player, "Health", 100f);
-        float maxHealth = ReadFloat(player, "MaxHealth", 100f);
-        float stamina = ReadFloat(player, "Stamina", 100f);
-        float maxStamina = ReadFloat(player, "MaxStamina", 100f);
-        float food = ReadFloat(player, "Food", 100f);
-        float water = ReadFloat(player, "Water", 100f);
-        float temperature = ReadFloat(player, "Temperature", 20f);
+        var statsComp = GetStatsComponent(player);
+        float health = ReadFloat(statsComp, player, "health", "Health", 1.0f);
+        float maxHealth = ReadFloat(statsComp, player, "MaxHealth", null, health <= 1.05f ? 1.0f : 100f);
+        float stamina = ReadFloat(statsComp, player, "Stamina", "stamina", 1.0f);
+        float maxStamina = ReadFloat(statsComp, player, "MaxStamina", null, stamina <= 1.05f ? 1.0f : 100f);
+        float food = ReadFloat(statsComp, player, "Food", "food", 1.0f);
+        float water = ReadFloat(statsComp, player, "water", "Water", 1.0f);
+        float temperature = ReadFloat(statsComp, player, "Temperature", null, 20f);
         int coins = player.TryGetProperty<int>("Coins", out int c) ? c : 0;
-        float weight = ReadFloat(player, "CurrentWeight", 0f);
-        float maxWeight = ReadFloat(player, "MaxWeight", 35f);
+        float weight = ReadFloat(statsComp, player, "CurrentWeight", null, 0f);
+        float maxWeight = ReadFloat(statsComp, player, "MaxWeight", null, 35f);
         bool isMounted = player.TryGetProperty<byte>("bIsMounted", out byte mounted) && mounted != 0;
         bool isInCombat = player.TryGetProperty<byte>("bIsInCombat", out byte combat) && combat != 0;
 
         var skills = new Dictionary<PlayerSkillType, float>(6);
         foreach (var (skillType, propName) in SkillPropertyNames)
         {
-            skills[skillType] = ReadFloat(player, propName, 0f);
+            skills[skillType] = ReadFloat(statsComp, player, propName, null, 0f);
         }
 
         return new PlayerStateSnapshot(
@@ -206,14 +218,28 @@ public sealed class PlayerService : IPlayerService, IDisposable
             return false;
         }
 
+        var statsComp = GetStatsComponent(player);
+        using (var call = UFunctionCall.Create(statsComp, "SetSkillActualProgress"))
+        {
+            if (call.IsValid)
+            {
+                call.Set<byte>("SkillToUpdate", (byte)skill)
+                    .Set("NewProgress", amount);
+                if (call.TryInvoke())
+                {
+                    return true;
+                }
+            }
+        }
+
         if (!SkillPropertyNames.TryGetValue(skill, out string? propName))
         {
             return false;
         }
 
-        float current = ReadFloat(player, propName, 0f);
+        float current = ReadFloat(statsComp, player, propName, null, 0f);
         float updated = Math.Max(0f, current + amount);
-        return player.TrySetProperty(propName, updated);
+        return statsComp.TrySetProperty(propName, updated) || player.TrySetProperty(propName, updated);
     }
 
     public bool AdjustStat(PlayerStatKind stat, float delta)
@@ -234,9 +260,27 @@ public sealed class PlayerService : IPlayerService, IDisposable
             return false;
         }
 
-        float current = ReadFloat(player, spec.PropName, spec.Max);
-        float updated = Math.Clamp(current + delta, spec.Min, spec.Max);
-        return player.TrySetProperty(spec.PropName, updated);
+        var statsComp = GetStatsComponent(player);
+        bool found = TryReadFloat(
+            statsComp,
+            player,
+            spec.PrimaryProp,
+            spec.FallbackProp,
+            out float current,
+            out var target,
+            out string propName);
+
+        if (!found)
+        {
+            current = spec.DefaultMax;
+        }
+
+        float max = spec.IsNormalized
+            ? (current <= 1.05f ? 1.0f : 100.0f)
+            : spec.DefaultMax;
+
+        float updated = Math.Clamp(current + delta, spec.Min, max);
+        return target.TrySetProperty(propName, updated);
     }
 
     /// <summary>
@@ -249,8 +293,86 @@ public sealed class PlayerService : IPlayerService, IDisposable
         _eventBus?.Publish(evt);
     }
 
-    private static float ReadFloat(UObject obj, string propName, float fallback)
-        => obj.TryGetProperty<float>(propName, out float val) ? val : fallback;
+    /// <summary>
+    /// Reads whether the player currently has the <c>IsInjured</c> status flag on <c>BP_CharacterStatsComponent</c>.
+    /// </summary>
+    public bool IsPlayerInjured() => ReadBoolStat("IsInjured");
+
+    /// <summary>
+    /// Reads whether the player currently has the <c>IsSick</c> status flag on <c>BP_CharacterStatsComponent</c>.
+    /// </summary>
+    public bool IsPlayerSick() => ReadBoolStat("IsSick");
+
+    private bool ReadBoolStat(string propName)
+    {
+        var player = GetPlayerCharacter();
+        if (player == null || !player.IsValid)
+        {
+            return false;
+        }
+
+        var statsComp = GetStatsComponent(player);
+        if (statsComp.TryGetProperty<byte>(propName, out byte b))
+        {
+            return b != 0;
+        }
+
+        return statsComp.Address != player.Address
+            && player.TryGetProperty<byte>(propName, out byte pb)
+            && pb != 0;
+    }
+
+    private static UObject GetStatsComponent(UObject player)
+        => player.GetObjectProperty("BP_CharacterStatsComponent") ?? player;
+
+    private static float ReadFloat(UObject statsComp, UObject player, string primaryProp, string? fallbackProp, float fallback)
+        => TryReadFloat(statsComp, player, primaryProp, fallbackProp, out float val, out _, out _) ? val : fallback;
+
+    private static bool TryReadFloat(
+        UObject statsComp,
+        UObject player,
+        string primaryProp,
+        string? fallbackProp,
+        out float value,
+        out UObject resolvedTarget,
+        out string resolvedProp)
+    {
+        if (statsComp.TryGetProperty<float>(primaryProp, out value))
+        {
+            resolvedTarget = statsComp;
+            resolvedProp = primaryProp;
+            return true;
+        }
+
+        if (fallbackProp != null && statsComp.TryGetProperty<float>(fallbackProp, out value))
+        {
+            resolvedTarget = statsComp;
+            resolvedProp = fallbackProp;
+            return true;
+        }
+
+        if (statsComp.Address != player.Address)
+        {
+            if (player.TryGetProperty<float>(primaryProp, out value))
+            {
+                resolvedTarget = player;
+                resolvedProp = primaryProp;
+                return true;
+            }
+
+            if (fallbackProp != null && player.TryGetProperty<float>(fallbackProp, out value))
+            {
+                resolvedTarget = player;
+                resolvedProp = fallbackProp;
+                return true;
+            }
+        }
+
+        value = 0f;
+        resolvedTarget = statsComp;
+        resolvedProp = primaryProp;
+        return false;
+    }
 
     private void TryRegisterDamageHooks(UFunctionHookRegistry hooks)
     {

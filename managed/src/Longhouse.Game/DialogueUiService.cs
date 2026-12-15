@@ -102,9 +102,16 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
     }
 
+    private const string ReplyButtonClickedMethodName =
+        "BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature";
+
+    private const string ReplyButtonClickedFunctionName =
+        "Function /Game/Blueprints/UI/Dialogue/UI_Reply.UI_Reply_C:BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature";
+
     private readonly object _gate = new();
     private readonly List<CustomDialogueOption> _options = new();
     private readonly Dictionary<nint, List<(CustomDialogueOption Option, nint WidgetPtr)>> _injectedWidgets = new();
+    private readonly Dictionary<nint, (nint DialogueWidgetPtr, CustomDialogueOption Option)> _injectedByWidget = new();
     private readonly List<IDisposable> _hooks = new();
     private readonly ILogger _logger;
     private bool _disposed;
@@ -197,9 +204,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
 
         var dialogue = new UObject(dialogueWidgetPtr);
-        var repliesBox = dialogue.GetObjectProperty("RepliesBox")
-            ?? dialogue.GetObjectProperty("RepliesContainer")
-            ?? dialogue.GetObjectProperty("PlayerRepliesBox");
+        var repliesBox = ResolveRepliesContainer(dialogue);
         if (repliesBox == null || !repliesBox.IsValid)
         {
             return Array.Empty<VanillaDialogueReply>();
@@ -263,7 +268,9 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             return false;
         }
 
-        if (targetWidget.InvokeNoParams("OnClicked") || targetWidget.InvokeNoParams("SelectReply"))
+        if (targetWidget.InvokeNoParams(ReplyButtonClickedMethodName)
+            || targetWidget.InvokeNoParams("OnClicked")
+            || targetWidget.InvokeNoParams("SelectReply"))
         {
             return true;
         }
@@ -306,6 +313,15 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
     }
 
+    private static UObject? ResolveRepliesContainer(UObject dialogue)
+    {
+        return dialogue.GetObjectProperty("PlayerResponseVerticalBox")
+            ?? dialogue.GetObjectProperty("PlayerResponseBox")
+            ?? dialogue.GetObjectProperty("RepliesBox")
+            ?? dialogue.GetObjectProperty("RepliesContainer")
+            ?? dialogue.GetObjectProperty("PlayerRepliesBox");
+    }
+
     private void TryRegisterDialogueHooks(UFunctionHookRegistry hooks)
     {
         try
@@ -318,7 +334,55 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
         catch (Exception ex)
         {
-            _logger.Debug($"Dialogue hooks not attached: {ex.Message}");
+            _logger.Debug($"Dialogue PlayerRepliesForNPC hook not attached: {ex.Message}");
+        }
+
+        try
+        {
+            string replyClickFuncName = UClass.Find("UI_Reply_C")
+                ?.FindFunction(ReplyButtonClickedMethodName)
+                ?.GetFullName()
+                ?? ReplyButtonClickedFunctionName;
+
+            _hooks.Add(hooks.Register(
+                "Longhouse.Game.DialogueUiService",
+                replyClickFuncName,
+                UFunctionHookPhase.Prefix,
+                OnReplyButtonClicked));
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"Dialogue reply click hook not attached: {ex.Message}");
+        }
+    }
+
+    private void OnReplyButtonClicked(UFunctionHookContext ctx)
+    {
+        if (ctx.UObject == 0)
+        {
+            return;
+        }
+
+        (nint DialogueWidgetPtr, CustomDialogueOption Option) match;
+        lock (_gate)
+        {
+            if (!_injectedByWidget.TryGetValue(ctx.UObject, out match))
+            {
+                return;
+            }
+        }
+
+        // Intercept custom top-option clicks before vanilla reply selection runs
+        // so vanilla reply indices 0..N-1 are never shifted or erroneously triggered.
+        ctx.SkipOriginal = true;
+
+        try
+        {
+            match.Option.OnSelected(match.DialogueWidgetPtr);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Custom dialogue option '{match.Option.Id}' callback failed: {ex.Message}");
         }
     }
 
@@ -341,7 +405,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
 
         var dialogue = new UObject(ctx.UObject);
-        var repliesBox = dialogue.GetObjectProperty("RepliesBox");
+        var repliesBox = ResolveRepliesContainer(dialogue);
         var replyClass = UClass.Find("UI_Reply_C");
         if (repliesBox == null || !repliesBox.IsValid || replyClass == null || !replyClass.IsValid)
         {
@@ -380,7 +444,19 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 
         lock (_gate)
         {
+            if (_injectedWidgets.TryGetValue(ctx.UObject, out var previous))
+            {
+                foreach (var (_, prevWidgetPtr) in previous)
+                {
+                    _injectedByWidget.Remove(prevWidgetPtr);
+                }
+            }
+
             _injectedWidgets[ctx.UObject] = created;
+            foreach (var (opt, widgetPtr) in created)
+            {
+                _injectedByWidget[widgetPtr] = (ctx.UObject, opt);
+            }
         }
     }
 

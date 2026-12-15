@@ -66,6 +66,23 @@ public sealed class InventoryService : IInventoryService
 
     public int GetPlayerCoins()
     {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return 0;
+        }
+
+        int coinCount = GetPlayerItemCount("Coin");
+        if (coinCount > 0)
+        {
+            return coinCount;
+        }
+
+        int coinsFallbackCount = GetPlayerItemCount("Coins");
+        if (coinsFallbackCount > 0)
+        {
+            return coinsFallbackCount;
+        }
+
         var inv = GetPlayerInventoryComponent();
         if (inv != null && inv.TryGetProperty<int>("Coins", out int invCoins))
         {
@@ -88,16 +105,8 @@ public sealed class InventoryService : IInventoryService
             return false;
         }
 
-        var target = GetPlayerInventoryComponent() ?? _playerService.GetPlayerCharacter();
-        if (target == null || !target.IsValid)
-        {
-            return false;
-        }
-
-        int current = GetPlayerCoins();
-        long updated = (long)current + amount;
-        int clamped = updated > int.MaxValue ? int.MaxValue : (int)updated;
-        return target.TrySetProperty("Coins", clamped);
+        return TryGiveItemToPlayer("Coin", amount)
+            || TryGiveItemCore("Coins", amount, condition: 100f, freshness: 100f, notify: true);
     }
 
     public bool TryRemovePlayerCoins(int amount)
@@ -107,19 +116,8 @@ public sealed class InventoryService : IInventoryService
             return false;
         }
 
-        int current = GetPlayerCoins();
-        if (current < amount)
-        {
-            return false;
-        }
-
-        var target = GetPlayerInventoryComponent() ?? _playerService.GetPlayerCharacter();
-        if (target == null || !target.IsValid)
-        {
-            return false;
-        }
-
-        return target.TrySetProperty("Coins", current - amount);
+        return TryTakeItemFromPlayer("Coin", amount)
+            || TryTakeItemCore("Coins", amount, notify: true);
     }
 
     public IReadOnlyList<InventoryStack> GetPlayerItems()
@@ -171,16 +169,14 @@ public sealed class InventoryService : IInventoryService
             return 0;
         }
 
-        string canonical = ResolveCanonicalRowName(itemRowNameOrAlias);
-        if (string.Equals(canonical, "Coin", StringComparison.OrdinalIgnoreCase))
-        {
-            return GetPlayerCoins();
-        }
+        string trimmed = itemRowNameOrAlias.Trim();
+        string canonical = ResolveCanonicalRowName(trimmed);
 
         int total = 0;
         foreach (var stack in GetPlayerItems())
         {
-            if (string.Equals(stack.RowName, canonical, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(stack.RowName, canonical, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(stack.RowName, trimmed, StringComparison.OrdinalIgnoreCase))
             {
                 total += stack.Count;
             }
@@ -197,19 +193,7 @@ public sealed class InventoryService : IInventoryService
         }
 
         string canonical = ResolveCanonicalRowName(itemRowNameOrAlias);
-        if (string.Equals(canonical, "Coin", StringComparison.OrdinalIgnoreCase))
-        {
-            return TryAddPlayerCoins(count);
-        }
-
-        var inv = GetPlayerInventoryComponent();
-        if (inv == null || !inv.IsValid)
-        {
-            return false;
-        }
-
-        return inv.InvokeWithFText("AddItemByName", $"{canonical}:{count}")
-            || inv.InvokeNoParams("RefreshInventory");
+        return TryGiveItemCore(canonical, count, condition: 100f, freshness: 100f, notify: true);
     }
 
     public bool TryTakeItemFromPlayer(string itemRowNameOrAlias, int count = 1)
@@ -220,23 +204,65 @@ public sealed class InventoryService : IInventoryService
         }
 
         string canonical = ResolveCanonicalRowName(itemRowNameOrAlias);
-        if (string.Equals(canonical, "Coin", StringComparison.OrdinalIgnoreCase))
-        {
-            return TryRemovePlayerCoins(count);
-        }
+        return TryTakeItemCore(canonical, count, notify: true);
+    }
 
-        if (GetPlayerItemCount(canonical) < count)
-        {
-            return false;
-        }
-
+    private bool TryGiveItemCore(string itemId, int count, float condition, float freshness, bool notify)
+    {
         var inv = GetPlayerInventoryComponent();
         if (inv == null || !inv.IsValid)
         {
             return false;
         }
 
-        return inv.InvokeWithFText("RemoveItemByName", $"{canonical}:{count}");
+        using (var call = UFunctionCall.Create(inv, "AddItemToInventory_BPI"))
+        {
+            if (call.IsValid)
+            {
+                call.SetFName("ItemId", itemId)
+                    .Set("Count", count)
+                    .Set<byte>("PassCondition", 1)
+                    .Set("CurrentHP", condition)
+                    .Set("MaxHP", 100f)
+                    .Set("Freshness", freshness)
+                    .Set<byte>("DisplayNotification", (byte)(notify ? 1 : 0))
+                    .Set<byte>("UpdateInventory", 1)
+                    .Set<byte>("CountAsPickUp", 1);
+                if (call.TryInvoke())
+                {
+                    return true;
+                }
+            }
+        }
+
+        return inv.InvokeWithFText("AddItemByName", $"{itemId}:{count}");
+    }
+
+    private bool TryTakeItemCore(string itemId, int count, bool notify)
+    {
+        var inv = GetPlayerInventoryComponent();
+        if (inv == null || !inv.IsValid)
+        {
+            return false;
+        }
+
+        using (var call = UFunctionCall.Create(inv, "RemoveItemFromInventory_ForTransfer"))
+        {
+            if (call.IsValid)
+            {
+                call.Set("Count", count)
+                    .Set<byte>("ShouldSpawn", 0)
+                    .Set<byte>("DisplayNotification", (byte)(notify ? 1 : 0))
+                    .Set<byte>("UpdateInventory", 1)
+                    .SetFName("ItemName", itemId);
+                if (call.TryInvoke())
+                {
+                    return true;
+                }
+            }
+        }
+
+        return inv.InvokeWithFText("RemoveItemByName", $"{itemId}:{count}");
     }
 
     public float GetPlayerCurrentWeightKg()
@@ -294,7 +320,8 @@ public sealed class InventoryService : IInventoryService
         }
 
         return player.GetObjectProperty("InventoryComponent")
-            ?? player.GetObjectProperty("BP_InventoryComponent");
+            ?? player.GetObjectProperty("BP_InventoryComponent")
+            ?? player.GetObjectProperty("Inventory");
     }
 
     private string ResolveCanonicalRowName(string query)

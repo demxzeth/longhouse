@@ -70,7 +70,7 @@ public sealed class VillageService : IVillageService
         string villageName = villageMgr != null && villageMgr.TryGetStringProperty("VillageName", out var vn)
             ? vn
             : "Player Village";
-        float rep = villageMgr != null && villageMgr.TryGetProperty<float>("DynastyReputation", out float dr) ? dr : 0f;
+        float rep = villageMgr != null && villageMgr.TryGetProperty<int>("DynastyReputation", out int dr) ? dr : 0f;
         int tax = villageMgr != null && villageMgr.TryGetProperty<int>("TaxToPay", out int tx) ? Math.Max(0, tx) : 0;
 
         var liveBuildings = GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName);
@@ -135,11 +135,17 @@ public sealed class VillageService : IVillageService
             return false;
         }
 
+        int delta = (int)MathF.Round(amount);
+        if (delta == 0)
+        {
+            return false;
+        }
+
         using (var call = UFunctionCall.Create(villageMgr, "AddDynastyReputation"))
         {
             if (call.IsValid)
             {
-                call.Set("Amount", amount);
+                call.Set("Amount", delta);
                 if (call.TryInvoke())
                 {
                     return true;
@@ -147,8 +153,10 @@ public sealed class VillageService : IVillageService
             }
         }
 
-        float current = villageMgr.TryGetProperty<float>("DynastyReputation", out float dr) ? dr : 0f;
-        return villageMgr.TrySetProperty("DynastyReputation", Math.Max(0f, current + amount));
+        int current = villageMgr.TryGetProperty<int>("DynastyReputation", out int dr) ? dr : 0;
+        long updated = (long)current + delta;
+        int clamped = updated < 0 ? 0 : (updated > int.MaxValue ? int.MaxValue : (int)updated);
+        return villageMgr.TrySetProperty<int>("DynastyReputation", clamped);
     }
 
     public bool AssignVillagerToWorkplace(nint npcActorPtr, nint buildingActorPtr)
