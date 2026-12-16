@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using Longhouse.Interop;
 using Longhouse.UE5;
 
@@ -83,12 +85,54 @@ public sealed class InventoryService : IInventoryService
     public const int CoinUnitsPerWholeCoin = 10;
 
     private static readonly string[] CoinRowNames = { "Coin", "Coins" };
-    private static readonly string[] InventoryArrayPropNames = { "Items", "Inventory_New" };
+    private static readonly string[] InventoryArrayPropNames = { "Items" };
+    private static readonly string[] ArmorContainerPropNames = { "ArmorCharacter", "ArmorParams" };
     private static readonly string[] ArmorSlotPropNames =
         { "Head", "Torso", "Body", "Legs", "Hands", "Feet", "Backpack", "Pouch" };
+    private static readonly int[] FallbackCountScanOffsets = { 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48 };
+    private static readonly int[] FallbackConditionScanOffsets = { 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52 };
+
+    private const int DefaultItemInventoryStructSize = 56;
+    private const int InventoryNewMapElementSize = 32;
+
+    private static readonly ItemInventoryStructSchema DefaultItemInventorySchema = new(
+        StructSize: DefaultItemInventoryStructSize,
+        ItemIdOffset: 0,
+        ItemIdSize: 8,
+        CountOffset: -1,
+        ConditionOffset: -1,
+        EquippedOffset: -1);
+
+    private static readonly ConcurrentDictionary<nint, ItemInventoryStructSchema> StructSchemaCache = new();
+    private static readonly ConcurrentDictionary<nint, FindArmorFuncLayout> FindArmorLayoutCache = new();
+    private static readonly ConcurrentDictionary<nint, EquippedStructFuncLayout> EquippedFuncLayoutCache = new();
+    private static nint _cachedItemInventoryStructPtr;
 
     private readonly IPlayerService _playerService;
     private readonly IItemCatalogService _catalog;
+
+    private sealed record MetadataPropertyEntry(string Name, int Offset, int Size, string? Type);
+
+    private sealed record ItemInventoryStructSchema(
+        int StructSize,
+        int ItemIdOffset,
+        int ItemIdSize,
+        int CountOffset,
+        int ConditionOffset,
+        int EquippedOffset);
+
+    private sealed record FindArmorFuncLayout(
+        string? SlotParamName,
+        string? StructParamName,
+        int StructParamOffset,
+        int StructParamSize,
+        string? FoundParamName);
+
+    private sealed record EquippedStructFuncLayout(
+        string? StructParamName,
+        int StructParamOffset,
+        int StructParamSize,
+        string? FoundParamName);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct UeTArrayRaw
@@ -122,6 +166,111 @@ public sealed class InventoryService : IInventoryService
     /// </summary>
     public static int ScaleInternalUnitsToCoins(int rawUnits)
         => Math.Max(0, rawUnits) / CoinUnitsPerWholeCoin;
+
+    /// <summary>
+    /// Pure parser for a raw <c>ST_ItemInventorys</c> (56-byte) struct buffer.
+    /// Supports both discovered field offsets and safe fallback heuristics when metadata is unavailable.
+    /// </summary>
+    public static InventoryStack? ParseItemInventoryStructBytes(
+        ReadOnlySpan<byte> structBytes,
+        int itemIdOffset,
+        int itemIdSize,
+        int countOffset,
+        int conditionOffset,
+        int equippedOffset,
+        bool forceEquipped,
+        Func<ulong, string>? fnameResolver = null,
+        IItemCatalogService? catalog = null,
+        string? fallbackRowName = null)
+    {
+        if (structBytes.IsEmpty)
+        {
+            return null;
+        }
+
+        string rowName = ReadStructItemId(structBytes, itemIdOffset, itemIdSize, fnameResolver);
+        if (string.IsNullOrWhiteSpace(rowName) ||
+            string.Equals(rowName, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(fallbackRowName) &&
+                !string.Equals(fallbackRowName.Trim(), "None", StringComparison.OrdinalIgnoreCase))
+            {
+                rowName = fallbackRowName.Trim();
+            }
+            else
+            {
+                return null;
+            }
+        }
+
+        int resolvedCountOffset = countOffset;
+        int stackCount;
+        if (countOffset >= 0 && countOffset <= structBytes.Length - 4)
+        {
+            stackCount = MemoryMarshal.Read<int>(structBytes.Slice(countOffset, 4));
+            if (stackCount <= 0)
+            {
+                return null;
+            }
+        }
+        else
+        {
+            stackCount = 1;
+            foreach (int candOffset in FallbackCountScanOffsets)
+            {
+                if (candOffset > structBytes.Length - 4 ||
+                    OverlapsRange(candOffset, 4, itemIdOffset, itemIdSize) ||
+                    (conditionOffset >= 0 && OverlapsRange(candOffset, 4, conditionOffset, 4)))
+                {
+                    continue;
+                }
+
+                int candidate = MemoryMarshal.Read<int>(structBytes.Slice(candOffset, 4));
+                if (candidate >= 1 && candidate <= 100_000)
+                {
+                    stackCount = candidate;
+                    resolvedCountOffset = candOffset;
+                    break;
+                }
+            }
+        }
+
+        float condition;
+        if (conditionOffset >= 0 && conditionOffset <= structBytes.Length - 4)
+        {
+            float rawCond = MemoryMarshal.Read<float>(structBytes.Slice(conditionOffset, 4));
+            condition = float.IsNaN(rawCond) || float.IsInfinity(rawCond) || rawCond < 0f
+                ? 100f
+                : rawCond;
+        }
+        else
+        {
+            condition = 100f;
+            foreach (int candOffset in FallbackConditionScanOffsets)
+            {
+                if (candOffset > structBytes.Length - 4 ||
+                    OverlapsRange(candOffset, 4, itemIdOffset, itemIdSize) ||
+                    (resolvedCountOffset >= 0 && OverlapsRange(candOffset, 4, resolvedCountOffset, 4)))
+                {
+                    continue;
+                }
+
+                float candidate = MemoryMarshal.Read<float>(structBytes.Slice(candOffset, 4));
+                if (!float.IsNaN(candidate) && !float.IsInfinity(candidate) && candidate > 0.001f && candidate <= 100f)
+                {
+                    condition = candidate;
+                    break;
+                }
+            }
+        }
+
+        bool equipped = forceEquipped ||
+            (equippedOffset >= 0 && equippedOffset < structBytes.Length && structBytes[equippedOffset] != 0);
+
+        return catalog != null
+            ? BuildStackFromRowName(rowName, stackCount, condition, equipped, catalog)
+            : new InventoryStack(rowName, rowName, stackCount, 0f, condition, equipped);
+    }
 
     public int GetPlayerCoins()
     {
@@ -393,28 +542,28 @@ public sealed class InventoryService : IInventoryService
         // 2. Currently held/equipped item via InventoryComponent_C.GetCurrentlyEquippedItem (and property fallback).
         if (inv != null && inv.IsValid)
         {
-            CollectFromEquippedFunction(inv, "GetCurrentlyEquippedItem", AddUnique);
+            CollectFromCurrentlyEquippedItem(inv, AddUnique);
             CollectFromObjectPropertyItem(inv, "CurrentlyEquippedItem", AddUnique);
             CollectFromObjectPropertyItem(inv, "EquippedItem", AddUnique);
         }
 
         if (player != null && player.IsValid)
         {
-            CollectFromEquippedFunction(player, "GetCurrentlyEquippedItem", AddUnique);
+            CollectFromCurrentlyEquippedItem(player, AddUnique);
             CollectFromObjectPropertyItem(player, "CurrentlyEquippedItem", AddUnique);
         }
 
-        // 3. ArmorCharacter / FindArmor.
+        // 3. ArmorCharacter / ArmorParams / FindArmor (slots 0..9).
         if (player != null && player.IsValid)
         {
             CollectArmorItems(player, AddUnique);
-            CollectFromEquippedFunction(player, "FindArmor", AddUnique);
+            CollectFromFindArmor(player, AddUnique);
         }
 
         if (inv != null && inv.IsValid)
         {
             CollectArmorItems(inv, AddUnique);
-            CollectFromEquippedFunction(inv, "FindArmor", AddUnique);
+            CollectFromFindArmor(inv, AddUnique);
         }
 
         // 4. QuickSlots (supports struct arrays, UObject* arrays, or inventory index arrays).
@@ -771,6 +920,20 @@ public sealed class InventoryService : IInventoryService
             return Array.Empty<InventoryStack>();
         }
 
+        // 1. Direct InventoryComponent_C.Inventory_New TMap<FName, ST_InventoryItemsArray> read
+        // (populates both player and merchant/NPC inventories).
+        var mapStacks = ReadStacksFromInventoryNewMap(inv, catalog, forceEquipped, out bool mapReadable);
+        if (mapReadable)
+        {
+            wasReadable = true;
+        }
+
+        if (mapStacks.Count > 0)
+        {
+            return mapStacks;
+        }
+
+        // 2. Direct TArray properties (e.g. Items, or Inventory_New only when not a TMap).
         foreach (string propName in InventoryArrayPropNames)
         {
             var stacks = ReadStacksFromArrayProperty(inv, propName, catalog, forceEquipped, out bool propKnown);
@@ -785,7 +948,21 @@ public sealed class InventoryService : IInventoryService
             }
         }
 
-        // Probe GetInventoryItems_BPI if direct array properties were empty or absent.
+        if (!mapReadable)
+        {
+            var invNewArray = ReadStacksFromArrayProperty(inv, "Inventory_New", catalog, forceEquipped, out bool propKnown);
+            if (propKnown)
+            {
+                wasReadable = true;
+            }
+
+            if (invNewArray.Count > 0)
+            {
+                return invNewArray;
+            }
+        }
+
+        // 3. Probe GetInventoryItems_BPI if direct map/array properties were empty or absent.
         var fn = inv.GetClass()?.FindFunction("GetInventoryItems_BPI");
         if (fn != null && fn.IsValid)
         {
@@ -809,7 +986,18 @@ public sealed class InventoryService : IInventoryService
                     return fnStacks;
                 }
 
-                // Some implementations populate backing arrays during GetInventoryItems_BPI.
+                // Some implementations populate backing storage during GetInventoryItems_BPI.
+                var refreshedMap = ReadStacksFromInventoryNewMap(inv, catalog, forceEquipped, out bool refreshedMapReadable);
+                if (refreshedMapReadable)
+                {
+                    wasReadable = true;
+                }
+
+                if (refreshedMap.Count > 0)
+                {
+                    return refreshedMap;
+                }
+
                 foreach (string propName in InventoryArrayPropNames)
                 {
                     var refreshed = ReadStacksFromArrayProperty(inv, propName, catalog, forceEquipped, out bool propKnown);
@@ -827,6 +1015,148 @@ public sealed class InventoryService : IInventoryService
         }
 
         return Array.Empty<InventoryStack>();
+    }
+
+    private static unsafe List<InventoryStack> ReadStacksFromInventoryNewMap(
+        UObject inv,
+        IItemCatalogService catalog,
+        bool forceEquipped,
+        out bool mapReadable)
+    {
+        mapReadable = false;
+        var result = new List<InventoryStack>();
+        if (!inv.IsValid || !NativeHostBridge.IsInitialized)
+        {
+            return result;
+        }
+
+        var cls = inv.GetClass();
+        if (cls == null || !cls.IsValid ||
+            !cls.TryGetPropertyOffset("Inventory_New", out int mapOffset, out int mapSize) ||
+            mapOffset < 0 ||
+            mapSize < 64)
+        {
+            return result;
+        }
+
+        // UE 4.27 Win64 TMap<FName, ST_InventoryItemsArray> (TSet / TSparseArray layout):
+        //   +0..7   : TSparseArray::Data.DataPtr (nint)
+        //   +8..11  : TSparseArray::Data.Num (int)
+        //   +12..15 : TSparseArray::Data.Max (int)
+        //   +16..31 : TBitArray::InlineData[4] (uint[4])
+        //   +32..39 : TBitArray::SecondaryData (nint)
+        //   +40..43 : TBitArray::NumBits (int)
+        //   +44..47 : TBitArray::MaxBits (int)
+        byte* mapBase = (byte*)(inv.Address + mapOffset);
+        nint dataPtr = *(nint*)(mapBase + 0);
+        int num = *(int*)(mapBase + 8);
+        int max = *(int*)(mapBase + 12);
+        nint secondaryData = *(nint*)(mapBase + 32);
+        int numBits = *(int*)(mapBase + 40);
+        int maxBits = *(int*)(mapBase + 44);
+
+        if (num == 0 && max >= 0 && max <= 16_384)
+        {
+            mapReadable = true;
+            return result;
+        }
+
+        if (!IsPlausibleUserPointer(dataPtr) || num <= 0 || num > max || max > 4096)
+        {
+            return result;
+        }
+
+        if (numBits < 0 || maxBits < 0 || numBits > maxBits || maxBits > 65_536)
+        {
+            return result;
+        }
+
+        uint* bitWords;
+        int bitWordCount;
+        if (maxBits > 128)
+        {
+            if (!IsPlausibleUserPointer(secondaryData))
+            {
+                return result;
+            }
+
+            bitWords = (uint*)secondaryData;
+            bitWordCount = (maxBits + 31) / 32;
+        }
+        else
+        {
+            bitWords = (uint*)(mapBase + 16);
+            bitWordCount = 4;
+        }
+
+        mapReadable = true;
+        int slotLimit = numBits > 0 ? Math.Min(num, numBits) : num;
+        var schema = GetItemInventoryStructSchema();
+        int structSize = schema.StructSize;
+
+        for (int i = 0; i < slotLimit; i++)
+        {
+            int wordIdx = i >> 5;
+            if (wordIdx >= bitWordCount)
+            {
+                break;
+            }
+
+            if ((bitWords[wordIdx] & (1u << (i & 31))) == 0)
+            {
+                continue;
+            }
+
+            // TSetElement<TPair<FName(8B), ST_InventoryItemsArray(16B)>> = 32 bytes:
+            //   [0..7]   : FName Key
+            //   [8..15]  : inner TArray.Data
+            //   [16..19] : inner TArray.Num
+            //   [20..23] : inner TArray.Max
+            //   [24..31] : HashNextId + HashIndex
+            byte* elem = (byte*)(dataPtr + (nint)i * InventoryNewMapElementSize);
+            ulong keyFNameRaw = *(ulong*)(elem + 0);
+            if (keyFNameRaw == 0)
+            {
+                continue;
+            }
+
+            string keyName = new FName(keyFNameRaw).ToString();
+            if (string.IsNullOrWhiteSpace(keyName) ||
+                string.Equals(keyName, "None", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            nint innerData = *(nint*)(elem + 8);
+            int innerNum = *(int*)(elem + 16);
+            int innerMax = *(int*)(elem + 20);
+            if (!IsPlausibleUserPointer(innerData) || innerNum <= 0 || innerNum > innerMax || innerMax > 1024)
+            {
+                continue;
+            }
+
+            for (int j = 0; j < innerNum; j++)
+            {
+                var itemBytes = new ReadOnlySpan<byte>((void*)(innerData + (nint)j * structSize), structSize);
+                var stack = ParseItemInventoryStructBytes(
+                    itemBytes,
+                    schema.ItemIdOffset,
+                    schema.ItemIdSize,
+                    schema.CountOffset,
+                    schema.ConditionOffset,
+                    schema.EquippedOffset,
+                    forceEquipped,
+                    fnameResolver: null,
+                    catalog: catalog,
+                    fallbackRowName: keyName);
+                if (stack != null)
+                {
+                    result.Add(stack);
+                }
+            }
+        }
+
+        return result;
     }
 
     private static List<InventoryStack> ReadStacksFromArrayProperty(
@@ -906,33 +1236,37 @@ public sealed class InventoryService : IInventoryService
             return result;
         }
 
-        bool hasId = TryResolveFirstField(
-            innerUStruct,
-            new[] { "ItemId", "ItemID", "ItemName", "ID", "RowName" },
-            out int idOffset,
-            out int idSize);
-        if (!hasId || (idSize != 8 && idSize != 16))
+        var schema = innerUStruct != 0 ? GetOrParseStructSchema(innerUStruct) : DefaultItemInventorySchema;
+        int idOffset = schema.ItemIdOffset;
+        int idSize = schema.ItemIdSize;
+        int countOffset = schema.CountOffset;
+        int condOffset = schema.ConditionOffset;
+        int eqOffset = schema.EquippedOffset;
+
+        if (TryResolveFirstField(innerUStruct, new[] { "ItemId", "ItemID", "ItemName", "ID", "RowName" }, out int exactIdOff, out int exactIdSize) &&
+            (exactIdSize == 8 || exactIdSize == 16))
         {
-            return result;
+            idOffset = exactIdOff;
+            idSize = exactIdSize;
         }
 
-        bool hasCount = TryResolveFirstField(
-            innerUStruct,
-            new[] { "Count", "Amount", "Quantity", "StackSize" },
-            out int countOffset,
-            out int countSize) && countSize == 4;
+        if (TryResolveFirstField(innerUStruct, new[] { "Count", "Amount", "Quantity", "StackSize" }, out int exactCountOff, out int exactCountSize) &&
+            exactCountSize == 4)
+        {
+            countOffset = exactCountOff;
+        }
 
-        bool hasCondition = TryResolveFirstField(
-            innerUStruct,
-            new[] { "Condition", "CurrentHP", "Durability", "HP" },
-            out int condOffset,
-            out int condSize) && condSize == 4;
+        if (TryResolveFirstField(innerUStruct, new[] { "Condition", "CurrentHP", "Durability", "HP" }, out int exactCondOff, out int exactCondSize) &&
+            exactCondSize == 4)
+        {
+            condOffset = exactCondOff;
+        }
 
-        bool hasEquipped = TryResolveFirstField(
-            innerUStruct,
-            new[] { "bIsEquipped", "IsEquipped", "Equipped" },
-            out int eqOffset,
-            out int eqSize) && eqSize == 1;
+        if (TryResolveFirstField(innerUStruct, new[] { "bIsEquipped", "IsEquipped", "Equipped" }, out int exactEqOff, out int exactEqSize) &&
+            exactEqSize == 1)
+        {
+            eqOffset = exactEqOff;
+        }
 
         byte[] buffer = new byte[elemSize];
         for (int i = 0; i < count; i++)
@@ -942,59 +1276,77 @@ public sealed class InventoryService : IInventoryService
                 continue;
             }
 
-            string rowName = ReadStructItemId(buffer, idOffset, idSize);
-            if (string.IsNullOrWhiteSpace(rowName) ||
-                string.Equals(rowName, "None", StringComparison.OrdinalIgnoreCase))
+            var stack = ParseItemInventoryStructBytes(
+                buffer,
+                idOffset,
+                idSize,
+                countOffset,
+                condOffset,
+                eqOffset,
+                forceEquipped,
+                fnameResolver: null,
+                catalog: catalog);
+            if (stack != null)
             {
-                continue;
+                result.Add(stack);
             }
-
-            int stackCount = hasCount && countOffset >= 0 && countOffset + 4 <= elemSize
-                ? Math.Max(0, MemoryMarshal.Read<int>(buffer.AsSpan(countOffset, 4)))
-                : 1;
-            if (stackCount <= 0)
-            {
-                continue;
-            }
-
-            float cond = hasCondition && condOffset >= 0 && condOffset + 4 <= elemSize
-                ? MemoryMarshal.Read<float>(buffer.AsSpan(condOffset, 4))
-                : 100f;
-
-            bool equipped = forceEquipped || (hasEquipped && eqOffset >= 0 && eqOffset < elemSize && buffer[eqOffset] != 0);
-            result.Add(BuildStackFromRowName(rowName, stackCount, cond, equipped, catalog));
         }
 
         return result;
     }
 
-    private static string ReadStructItemId(byte[] buffer, int offset, int size)
+    private static string ReadStructItemId(
+        ReadOnlySpan<byte> buffer,
+        int offset,
+        int size,
+        Func<ulong, string>? fnameResolver = null)
     {
-        if (offset < 0 || offset + size > buffer.Length)
+        if (offset < 0 || size <= 0 || offset > buffer.Length - size)
         {
             return string.Empty;
         }
 
         if (size == 8)
         {
-            ulong rawFName = MemoryMarshal.Read<ulong>(buffer.AsSpan(offset, 8));
-            return rawFName != 0 ? new FName(rawFName).ToString() : string.Empty;
+            ulong rawFName = MemoryMarshal.Read<ulong>(buffer.Slice(offset, 8));
+            if (rawFName == 0)
+            {
+                return string.Empty;
+            }
+
+            if (fnameResolver != null)
+            {
+                return fnameResolver(rawFName) ?? string.Empty;
+            }
+
+            return NativeHostBridge.IsInitialized ? new FName(rawFName).ToString() : string.Empty;
         }
 
         if (size == 16)
         {
+            if (fnameResolver != null)
+            {
+                ulong rowFName = MemoryMarshal.Read<ulong>(buffer.Slice(offset + 8, 8));
+                return rowFName != 0 ? (fnameResolver(rowFName) ?? string.Empty) : string.Empty;
+            }
+
+            if (!NativeHostBridge.IsInitialized)
+            {
+                return string.Empty;
+            }
+
             // FDataTableRowHandle: UDataTable* (8B) + FName RowName (8B)
-            nint firstPtr = MemoryMarshal.Read<nint>(buffer.AsSpan(offset, 8));
+            nint firstPtr = MemoryMarshal.Read<nint>(buffer.Slice(offset, 8));
             if (firstPtr != 0 && NativeHostBridge.GetObjectClass(firstPtr) != 0)
             {
-                ulong rowFName = MemoryMarshal.Read<ulong>(buffer.AsSpan(offset + 8, 8));
+                ulong rowFName = MemoryMarshal.Read<ulong>(buffer.Slice(offset + 8, 8));
                 return rowFName != 0 ? new FName(rowFName).ToString() : string.Empty;
             }
 
             // FString: wchar_t* Data (8B) + int Num (4B) + int Max (4B)
-            int num = MemoryMarshal.Read<int>(buffer.AsSpan(offset + 8, 4));
-            int max = MemoryMarshal.Read<int>(buffer.AsSpan(offset + 12, 4));
-            if (firstPtr > 0x10000 && num > 1 && num <= max && max < 1024)
+            int num = MemoryMarshal.Read<int>(buffer.Slice(offset + 8, 4));
+            int max = MemoryMarshal.Read<int>(buffer.Slice(offset + 12, 4));
+            if (IsPlausibleUserPointer(firstPtr) && num > 1 && num <= max && max < 1024)
             {
                 return Marshal.PtrToStringUni(firstPtr, num - 1) ?? string.Empty;
             }
@@ -1076,54 +1428,252 @@ public sealed class InventoryService : IInventoryService
         out bool anyParamRead)
     {
         anyParamRead = false;
+        bool readAny = false;
         var result = new List<InventoryStack>();
+        var triedParams = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (string paramName in paramNames)
+        void TryReadParam(string paramName)
         {
+            if (string.IsNullOrWhiteSpace(paramName) || !triedParams.Add(paramName))
+            {
+                return;
+            }
+
             if (!fn.TryGetPropertyOffset(paramName, out _, out int elemSize) || elemSize != 16)
             {
-                continue;
+                return;
             }
 
             if (!call.TryGetResult<UeTArrayRaw>(out var rawArr, paramName))
             {
-                continue;
+                return;
             }
 
-            anyParamRead = true;
-            if (rawArr.Data <= 0x10000 || rawArr.Num <= 0 || rawArr.Num > 10_000)
+            readAny = true;
+            if (!IsPlausibleUserPointer(rawArr.Data) ||
+                rawArr.Num <= 0 ||
+                rawArr.Num > 4096 ||
+                (rawArr.Max > 0 && rawArr.Num > rawArr.Max))
             {
-                continue;
+                return;
             }
 
             nint firstPtr = *(nint*)rawArr.Data;
-            if (firstPtr <= 0x10000 || NativeHostBridge.GetObjectClass(firstPtr) == 0)
+            if (IsPlausibleUserPointer(firstPtr) && NativeHostBridge.GetObjectClass(firstPtr) != 0)
             {
-                continue;
-            }
-
-            for (int i = 0; i < rawArr.Num; i++)
-            {
-                nint elemPtr = *(nint*)(rawArr.Data + i * nint.Size);
-                if (elemPtr <= 0x10000 || NativeHostBridge.GetObjectClass(elemPtr) == 0)
+                for (int i = 0; i < rawArr.Num; i++)
                 {
-                    continue;
+                    nint elemPtr = *(nint*)(rawArr.Data + (nint)i * nint.Size);
+                    if (!IsPlausibleUserPointer(elemPtr) || NativeHostBridge.GetObjectClass(elemPtr) == 0)
+                    {
+                        continue;
+                    }
+
+                    var stack = ReadStackFromUObject(new UObject(elemPtr), catalog, forceEquipped);
+                    if (stack != null)
+                    {
+                        result.Add(stack);
+                    }
                 }
 
-                var stack = ReadStackFromUObject(new UObject(elemPtr), catalog, forceEquipped);
+                return;
+            }
+
+            // Elements are raw ST_ItemInventorys value structs (56 bytes each).
+            var schema = GetItemInventoryStructSchema();
+            int structSize = schema.StructSize;
+            for (int i = 0; i < rawArr.Num; i++)
+            {
+                var elemSpan = new ReadOnlySpan<byte>((void*)(rawArr.Data + (nint)i * structSize), structSize);
+                var stack = ParseItemInventoryStructBytes(
+                    elemSpan,
+                    schema.ItemIdOffset,
+                    schema.ItemIdSize,
+                    schema.CountOffset,
+                    schema.ConditionOffset,
+                    schema.EquippedOffset,
+                    forceEquipped,
+                    fnameResolver: null,
+                    catalog: catalog);
                 if (stack != null)
                 {
                     result.Add(stack);
                 }
             }
+        }
 
+        foreach (string paramName in paramNames)
+        {
+            TryReadParam(paramName);
             if (result.Count > 0)
             {
+                anyParamRead = readAny;
                 return result;
             }
         }
 
+        // Fallback: inspect UFunction metadata for any 16-byte ArrayProperty output parameter.
+        foreach (var prop in ReadMetadataProperties(fn.Address))
+        {
+            if (prop.Size != 16)
+            {
+                continue;
+            }
+
+            if (prop.Type != null && !prop.Type.Equals("ArrayProperty", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            TryReadParam(prop.Name);
+            if (result.Count > 0)
+            {
+                anyParamRead = readAny;
+                return result;
+            }
+        }
+
+        anyParamRead = readAny;
         return result;
+    }
+
+    private void CollectFromFindArmor(UObject target, Action<InventoryStack> addUnique)
+    {
+        var fn = target.GetClass()?.FindFunction("FindArmor");
+        if (fn == null || !fn.IsValid)
+        {
+            return;
+        }
+
+        var layout = GetOrParseFindArmorLayout(fn.Address);
+        if (string.IsNullOrEmpty(layout.SlotParamName) || string.IsNullOrEmpty(layout.StructParamName))
+        {
+            CollectFromEquippedFunction(target, "FindArmor", addUnique);
+            return;
+        }
+
+        var schema = GetItemInventoryStructSchema();
+        int bufSize = Math.Max(layout.StructParamSize, schema.StructSize);
+        byte[] structBuf = new byte[bufSize];
+
+        for (byte slot = 0; slot <= 9; slot++)
+        {
+            using var call = UFunctionCall.Create(target, fn);
+            if (!call.IsValid)
+            {
+                break;
+            }
+
+            call.Set(layout.SlotParamName, slot);
+            if (!call.TryInvoke())
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(layout.FoundParamName) &&
+                call.TryGetResult<byte>(out byte foundByte, layout.FoundParamName) &&
+                foundByte == 0)
+            {
+                continue;
+            }
+
+            Array.Clear(structBuf);
+            int copied = 0;
+            bool gotBytes = call.TryGetRawBytes(layout.StructParamName, structBuf, out copied);
+            if (!gotBytes && layout.StructParamOffset >= 0 && layout.StructParamSize > 0)
+            {
+                int toRead = Math.Min(layout.StructParamSize, structBuf.Length);
+                if (call.TryReadRawBytesAt(layout.StructParamOffset, structBuf.AsSpan(0, toRead)))
+                {
+                    gotBytes = true;
+                    copied = toRead;
+                }
+            }
+
+            if (!gotBytes || copied < 8)
+            {
+                continue;
+            }
+
+            var stack = ParseItemInventoryStructBytes(
+                structBuf.AsSpan(0, copied),
+                schema.ItemIdOffset,
+                schema.ItemIdSize,
+                schema.CountOffset,
+                schema.ConditionOffset,
+                schema.EquippedOffset,
+                forceEquipped: true,
+                fnameResolver: null,
+                catalog: _catalog);
+            if (stack != null)
+            {
+                addUnique(stack);
+            }
+        }
+    }
+
+    private void CollectFromCurrentlyEquippedItem(UObject target, Action<InventoryStack> addUnique)
+    {
+        var fn = target.GetClass()?.FindFunction("GetCurrentlyEquippedItem");
+        if (fn == null || !fn.IsValid)
+        {
+            return;
+        }
+
+        var layout = GetOrParseEquippedStructFuncLayout(fn.Address);
+        if (string.IsNullOrEmpty(layout.StructParamName))
+        {
+            CollectFromEquippedFunction(target, "GetCurrentlyEquippedItem", addUnique);
+            return;
+        }
+
+        using var call = UFunctionCall.Create(target, fn);
+        if (!call.IsValid || !call.TryInvoke())
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(layout.FoundParamName) &&
+            call.TryGetResult<byte>(out byte foundByte, layout.FoundParamName) &&
+            foundByte == 0)
+        {
+            return;
+        }
+
+        var schema = GetItemInventoryStructSchema();
+        int bufSize = Math.Max(layout.StructParamSize, schema.StructSize);
+        byte[] structBuf = new byte[bufSize];
+        int copied = 0;
+        bool gotBytes = call.TryGetRawBytes(layout.StructParamName, structBuf, out copied);
+        if (!gotBytes && layout.StructParamOffset >= 0 && layout.StructParamSize > 0)
+        {
+            int toRead = Math.Min(layout.StructParamSize, structBuf.Length);
+            if (call.TryReadRawBytesAt(layout.StructParamOffset, structBuf.AsSpan(0, toRead)))
+            {
+                gotBytes = true;
+                copied = toRead;
+            }
+        }
+
+        if (!gotBytes || copied < 8)
+        {
+            return;
+        }
+
+        var stack = ParseItemInventoryStructBytes(
+            structBuf.AsSpan(0, copied),
+            schema.ItemIdOffset,
+            schema.ItemIdSize,
+            schema.CountOffset,
+            schema.ConditionOffset,
+            schema.EquippedOffset,
+            forceEquipped: true,
+            fnameResolver: null,
+            catalog: _catalog);
+        if (stack != null)
+        {
+            addUnique(stack);
+        }
     }
 
     private void CollectFromEquippedFunction(UObject target, string functionName, Action<InventoryStack> addUnique)
@@ -1208,35 +1758,38 @@ public sealed class InventoryService : IInventoryService
 
     private void CollectArmorItems(UObject target, Action<InventoryStack> addUnique)
     {
-        foreach (var arrStack in ReadStacksFromArrayProperty(target, "ArmorCharacter", _catalog, forceEquipped: true, out _))
+        foreach (string containerProp in ArmorContainerPropNames)
         {
-            addUnique(arrStack);
-        }
-
-        var armorComp = target.GetObjectProperty("ArmorCharacter");
-        if (armorComp == null || !armorComp.IsValid || NativeHostBridge.GetObjectClass(armorComp.Address) == 0)
-        {
-            return;
-        }
-
-        foreach (string armorProp in new[] { "Items", "Inventory_New", "EquippedArmor", "ArmorSlots" })
-        {
-            foreach (var stack in ReadStacksFromArrayProperty(armorComp, armorProp, _catalog, forceEquipped: true, out _))
+            foreach (var arrStack in ReadStacksFromArrayProperty(target, containerProp, _catalog, forceEquipped: true, out _))
             {
-                addUnique(stack);
+                addUnique(arrStack);
             }
-        }
 
-        foreach (string slotProp in ArmorSlotPropNames)
-        {
-            CollectFromObjectPropertyItem(armorComp, slotProp, addUnique);
-            if (armorComp.TryGetProperty<ulong>(slotProp, out ulong slotFName) && slotFName != 0)
+            var armorComp = target.GetObjectProperty(containerProp);
+            if (armorComp == null || !armorComp.IsValid || NativeHostBridge.GetObjectClass(armorComp.Address) == 0)
             {
-                string rowName = new FName(slotFName).ToString();
-                if (!string.IsNullOrWhiteSpace(rowName) &&
-                    !string.Equals(rowName, "None", StringComparison.OrdinalIgnoreCase))
+                continue;
+            }
+
+            foreach (string armorProp in new[] { "Items", "Inventory_New", "EquippedArmor", "ArmorSlots", "ArmorParams" })
+            {
+                foreach (var stack in ReadStacksFromArrayProperty(armorComp, armorProp, _catalog, forceEquipped: true, out _))
                 {
-                    addUnique(BuildStackFromRowName(rowName, 1, 100f, equipped: true, _catalog));
+                    addUnique(stack);
+                }
+            }
+
+            foreach (string slotProp in ArmorSlotPropNames)
+            {
+                CollectFromObjectPropertyItem(armorComp, slotProp, addUnique);
+                if (armorComp.TryGetProperty<ulong>(slotProp, out ulong slotFName) && slotFName != 0)
+                {
+                    string rowName = new FName(slotFName).ToString();
+                    if (!string.IsNullOrWhiteSpace(rowName) &&
+                        !string.Equals(rowName, "None", StringComparison.OrdinalIgnoreCase))
+                    {
+                        addUnique(BuildStackFromRowName(rowName, 1, 100f, equipped: true, _catalog));
+                    }
                 }
             }
         }
@@ -1317,5 +1870,322 @@ public sealed class InventoryService : IInventoryService
 
         value = false;
         return false;
+    }
+
+    private static ItemInventoryStructSchema GetItemInventoryStructSchema()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return DefaultItemInventorySchema;
+        }
+
+        nint structPtr = Volatile.Read(ref _cachedItemInventoryStructPtr);
+        if (structPtr == 0)
+        {
+            structPtr = UClass.Find("ST_ItemInventorys")?.Address
+                ?? UObject.Find("/Game/Blueprints/Items/Structures/ST_ItemInventorys.ST_ItemInventorys")?.Address
+                ?? UObject.Find("UserDefinedStruct /Game/Blueprints/Items/Structures/ST_ItemInventorys.ST_ItemInventorys")?.Address
+                ?? 0;
+            if (structPtr != 0)
+            {
+                Volatile.Write(ref _cachedItemInventoryStructPtr, structPtr);
+            }
+        }
+
+        return structPtr != 0 ? GetOrParseStructSchema(structPtr) : DefaultItemInventorySchema;
+    }
+
+    private static ItemInventoryStructSchema GetOrParseStructSchema(nint ustructPtr)
+    {
+        if (ustructPtr == 0 || !NativeHostBridge.IsInitialized)
+        {
+            return DefaultItemInventorySchema;
+        }
+
+        return StructSchemaCache.GetOrAdd(ustructPtr, static ptr =>
+        {
+            var props = ReadMetadataProperties(ptr);
+            if (props.Count == 0)
+            {
+                return DefaultItemInventorySchema;
+            }
+
+            int itemIdOffset = -1;
+            int itemIdSize = 8;
+            int countOffset = -1;
+            int conditionOffset = -1;
+            int equippedOffset = -1;
+            int maxEnd = 0;
+
+            foreach (var p in props)
+            {
+                if (p.Offset >= 0 && p.Size > 0)
+                {
+                    maxEnd = Math.Max(maxEnd, p.Offset + p.Size);
+                }
+
+                if (itemIdOffset < 0 &&
+                    (p.Size == 8 || p.Size == 16) &&
+                    (MatchesAnyPrefix(p.Name, "ItemID", "ItemId", "ItemName", "RowName", "ID_") ||
+                     string.Equals(p.Name, "ID", StringComparison.OrdinalIgnoreCase)))
+                {
+                    itemIdOffset = p.Offset;
+                    itemIdSize = p.Size;
+                }
+                else if (countOffset < 0 &&
+                    p.Size == 4 &&
+                    MatchesAnyPrefix(p.Name, "Count", "Amount", "Quantity", "StackSize"))
+                {
+                    countOffset = p.Offset;
+                }
+                else if (conditionOffset < 0 &&
+                    p.Size == 4 &&
+                    MatchesAnyPrefix(p.Name, "CurrentHP", "Condition", "Durability", "HP"))
+                {
+                    conditionOffset = p.Offset;
+                }
+                else if (equippedOffset < 0 &&
+                    p.Size == 1 &&
+                    MatchesAnyPrefix(p.Name, "IsEquipped", "bIsEquipped", "Equipped"))
+                {
+                    equippedOffset = p.Offset;
+                }
+            }
+
+            if (itemIdOffset < 0)
+            {
+                itemIdOffset = 0;
+                itemIdSize = 8;
+            }
+
+            int alignedSize = maxEnd > 0 ? ((maxEnd + 7) & ~7) : DefaultItemInventoryStructSize;
+            int structSize = Math.Max(DefaultItemInventoryStructSize, alignedSize);
+            return new ItemInventoryStructSchema(
+                structSize,
+                itemIdOffset,
+                itemIdSize,
+                countOffset,
+                conditionOffset,
+                equippedOffset);
+        });
+    }
+
+    private static FindArmorFuncLayout GetOrParseFindArmorLayout(nint fnPtr)
+    {
+        return FindArmorLayoutCache.GetOrAdd(fnPtr, static ptr =>
+        {
+            var props = ReadMetadataProperties(ptr);
+            if (props.Count == 0)
+            {
+                return new FindArmorFuncLayout(null, null, -1, 0, null);
+            }
+
+            MetadataPropertyEntry? slotParam = null;
+            MetadataPropertyEntry? structParam = null;
+            MetadataPropertyEntry? foundParam = null;
+
+            // 1. Identify 1-byte input slot param (prefer named ArmorSlot/Slot/Key, else lowest-offset 1-byte param).
+            foreach (var p in props)
+            {
+                if (p.Size == 1 && MatchesAnyContains(p.Name, "ArmorSlot", "Slot", "Key", "BodyPart", "ArmorType"))
+                {
+                    slotParam = p;
+                    break;
+                }
+            }
+
+            if (slotParam == null)
+            {
+                foreach (var p in props.OrderBy(x => x.Offset))
+                {
+                    if (p.Size == 1 && !MatchesAnyContains(p.Name, "Found", "ReturnValue", "Success", "IsValid"))
+                    {
+                        slotParam = p;
+                        break;
+                    }
+                }
+            }
+
+            if (slotParam == null)
+            {
+                slotParam = props.Where(x => x.Size == 1).OrderBy(x => x.Offset).FirstOrDefault();
+            }
+
+            // 2. Identify >= 40-byte output struct param (prefer named Value/Item/Armor, then size 56).
+            foreach (var p in props)
+            {
+                if (p.Size >= 40 && MatchesAnyContains(p.Name, "Value", "Item", "Armor", "ReturnValue"))
+                {
+                    structParam = p;
+                    break;
+                }
+            }
+
+            structParam ??= props.FirstOrDefault(x => x.Size == DefaultItemInventoryStructSize)
+                ?? props.FirstOrDefault(x => x.Size >= 40);
+
+            // 3. Identify 1-byte output bool param distinct from slotParam.
+            int slotOffset = slotParam?.Offset ?? -1;
+            foreach (var p in props)
+            {
+                if (p.Size == 1 &&
+                    p.Offset != slotOffset &&
+                    MatchesAnyContains(p.Name, "Found", "ReturnValue", "bFound", "Success", "IsValid"))
+                {
+                    foundParam = p;
+                    break;
+                }
+            }
+
+            foundParam ??= props
+                .Where(x => x.Size == 1 && x.Offset != slotOffset)
+                .OrderByDescending(x => string.Equals(x.Type, "BoolProperty", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(x => x.Offset)
+                .FirstOrDefault();
+
+            return new FindArmorFuncLayout(
+                slotParam?.Name,
+                structParam?.Name,
+                structParam?.Offset ?? -1,
+                structParam?.Size ?? 0,
+                foundParam?.Name);
+        });
+    }
+
+    private static EquippedStructFuncLayout GetOrParseEquippedStructFuncLayout(nint fnPtr)
+    {
+        return EquippedFuncLayoutCache.GetOrAdd(fnPtr, static ptr =>
+        {
+            var props = ReadMetadataProperties(ptr);
+            if (props.Count == 0)
+            {
+                return new EquippedStructFuncLayout(null, -1, 0, null);
+            }
+
+            MetadataPropertyEntry? structParam = null;
+            foreach (var p in props)
+            {
+                if (p.Size >= 40 && MatchesAnyContains(p.Name, "Item", "ReturnValue", "Equipped", "Value"))
+                {
+                    structParam = p;
+                    break;
+                }
+            }
+
+            structParam ??= props.FirstOrDefault(x => x.Size == DefaultItemInventoryStructSize)
+                ?? props.FirstOrDefault(x => x.Size >= 40);
+
+            int structOffset = structParam?.Offset ?? -1;
+            MetadataPropertyEntry? foundParam = null;
+            foreach (var p in props)
+            {
+                if (p.Size == 1 &&
+                    p.Offset != structOffset &&
+                    MatchesAnyContains(p.Name, "Found", "bFound", "IsValid", "Success", "ReturnValue"))
+                {
+                    foundParam = p;
+                    break;
+                }
+            }
+
+            foundParam ??= props.FirstOrDefault(x =>
+                x.Size == 1 &&
+                x.Offset != structOffset &&
+                string.Equals(x.Type, "BoolProperty", StringComparison.OrdinalIgnoreCase));
+
+            return new EquippedStructFuncLayout(
+                structParam?.Name,
+                structParam?.Offset ?? -1,
+                structParam?.Size ?? 0,
+                foundParam?.Name);
+        });
+    }
+
+    private static List<MetadataPropertyEntry> ReadMetadataProperties(nint ustructOrFuncPtr)
+    {
+        var list = new List<MetadataPropertyEntry>();
+        if (ustructOrFuncPtr == 0 || !NativeHostBridge.IsInitialized)
+        {
+            return list;
+        }
+
+        string? json = NativeHostBridge.ExportClassMetadataEx(ustructOrFuncPtr, includeSuper: false)
+            ?? NativeHostBridge.ExportClassMetadata(ustructOrFuncPtr);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return list;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("properties", out var propsEl) ||
+                propsEl.ValueKind != JsonValueKind.Array)
+            {
+                return list;
+            }
+
+            foreach (var p in propsEl.EnumerateArray())
+            {
+                string? name = p.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+
+                int offset = p.TryGetProperty("offset", out var oEl) && oEl.TryGetInt32(out int off) ? off : -1;
+                int size = p.TryGetProperty("size", out var sEl) && sEl.TryGetInt32(out int sz) ? sz : 0;
+                string? type = p.TryGetProperty("type", out var tEl) ? tEl.GetString() : null;
+                list.Add(new MetadataPropertyEntry(name, offset, size, type));
+            }
+        }
+        catch
+        {
+            // Ignore malformed metadata JSON and fall back cleanly.
+        }
+
+        return list;
+    }
+
+    private static bool MatchesAnyPrefix(string name, params string[] prefixes)
+    {
+        foreach (string prefix in prefixes)
+        {
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesAnyContains(string name, params string[] tokens)
+    {
+        foreach (string token in tokens)
+        {
+            if (name.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool OverlapsRange(int startA, int lenA, int startB, int lenB)
+    {
+        if (startB < 0 || lenB <= 0)
+        {
+            return false;
+        }
+
+        return startA < startB + lenB && startB < startA + lenA;
+    }
+
+    private static bool IsPlausibleUserPointer(nint ptr)
+    {
+        ulong addr = unchecked((ulong)ptr);
+        return addr > 0x10000UL && addr < 0x00007FFFFFFFFFFFUL;
     }
 }

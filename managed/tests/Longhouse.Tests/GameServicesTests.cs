@@ -1,9 +1,11 @@
+using System.Runtime.InteropServices;
 using Longhouse.Butter;
 using Longhouse.Core;
 using Longhouse.Game;
 using Longhouse.Interop;
 using Longhouse.Patching;
 using Longhouse.Runtime;
+using Longhouse.UE5;
 using Xunit;
 
 namespace Longhouse.Tests;
@@ -406,6 +408,229 @@ public sealed class GameServicesTests
             NpcAnimationService.FindBestMontageMatch(
                 new[] { "AM_NPC_Wave", "AM_NPC_Nod" },
                 new[] { "Backflip" }));
+    }
+
+    [Fact]
+    public void NpcService_DecodeRawAge_FamilySnapshot_AndGetActorLocation_WorkAsExpected()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        // IEEE-754 float bit patterns from live UE4 BP_CharacterStatsComponent_C.Age
+        int bits58_25 = BitConverter.SingleToInt32Bits(58.25f);
+        Assert.Equal(0x42690000, bits58_25);
+        Assert.Equal(1114177536, bits58_25);
+        Assert.Equal(58, NpcService.DecodeRawAge(58.25f, bits58_25));
+
+        int bits35_0 = BitConverter.SingleToInt32Bits(35.0f);
+        Assert.Equal(0x420C0000, bits35_0);
+        Assert.Equal(1108082688, bits35_0);
+        Assert.Equal(35, NpcService.DecodeRawAge(35.0f, bits35_0));
+
+        // Fallback to int when floatCandidate is NaN or out of range; default 25 when both invalid
+        Assert.Equal(42, NpcService.DecodeRawAge(float.NaN, 42));
+        Assert.Equal(25, NpcService.DecodeRawAge(-1f, 1114177536));
+
+        var skills = new Dictionary<PlayerSkillType, float>();
+        var defaultSnapshot = new NpcSnapshot(
+            ActorPtr: 0x1234,
+            PersistentNpcId: "npc_0123456789abcdef",
+            DisplayName: "Uniegost",
+            Gender: NpcGender.Male,
+            BirthYear: 980,
+            Age: 45,
+            Affection: 50,
+            Mood: 10,
+            Role: "Castellan",
+            VillageName: "Gostovia",
+            IsPlayerVillager: false,
+            Location: GameVector3.Zero,
+            Skills: skills);
+
+        Assert.Null(defaultSnapshot.PartnerName);
+        Assert.Null(defaultSnapshot.ChildrenNames);
+
+        var familySnapshot = new NpcSnapshot(
+            ActorPtr: 0x1234,
+            PersistentNpcId: "npc_0123456789abcdef",
+            DisplayName: "Uniegost",
+            Gender: NpcGender.Male,
+            BirthYear: 980,
+            Age: 45,
+            Affection: 50,
+            Mood: 10,
+            Role: "Castellan",
+            VillageName: "Gostovia",
+            IsPlayerVillager: false,
+            Location: GameVector3.Zero,
+            Skills: skills,
+            PartnerName: "Dobroniega",
+            ChildrenNames: new[] { "Marek" });
+
+        Assert.Equal("Dobroniega", familySnapshot.PartnerName);
+        Assert.Equal(new[] { "Marek" }, familySnapshot.ChildrenNames);
+
+        var player = new PlayerService();
+        using var worldEnv = new WorldEnvironmentService();
+        using var npcService = new NpcService(player, worldEnv);
+        INpcService npcInterface = npcService;
+        Assert.Null(npcInterface.GetActorLocation(0x1234));
+    }
+
+    [Fact]
+    public void WorldEnvironmentService_CacheInvalidationAndDispose_UnsubscribeCleanly()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        var bus = new EventBus();
+        var lifecycle = new GameLifecycleService(bus);
+
+        using (var env = new WorldEnvironmentService(lifecycle, bus))
+        {
+            env.InvalidateSettlementCache();
+            bus.Publish(new SaveLoadedEvent("AutoSave_1"));
+            bus.Publish(new NewCampaignStartedEvent("Valley"));
+            Assert.Null(env.GetCurrentPlayerSettlement());
+        }
+
+        // Publishing after Dispose must not invoke disposed handler or throw
+        bus.Publish(new SaveLoadedEvent("AutoSave_2"));
+        bus.Publish(new NewCampaignStartedEvent("Oxbow"));
+    }
+
+    [Fact]
+    public unsafe void InventoryService_ParseItemInventoryStructBytes_AndUFunctionCallRawBytes_WorkCorrectly()
+    {
+        byte[] structBytes = new byte[56];
+        const int itemIdOffset = 0;
+        const int countOffset = 16;
+        const int conditionOffset = 20;
+        const int equippedOffset = 24;
+
+        ulong fnameKey = 0x1122;
+        int count = 3;
+        float condition = 87.5f;
+        MemoryMarshal.Write(structBytes.AsSpan(itemIdOffset, 8), in fnameKey);
+        MemoryMarshal.Write(structBytes.AsSpan(countOffset, 4), in count);
+        MemoryMarshal.Write(structBytes.AsSpan(conditionOffset, 4), in condition);
+        structBytes[equippedOffset] = 1;
+
+        InventoryStack? parsed = InventoryService.ParseItemInventoryStructBytes(
+            structBytes,
+            itemIdOffset: itemIdOffset,
+            itemIdSize: 8,
+            countOffset: countOffset,
+            conditionOffset: conditionOffset,
+            equippedOffset: equippedOffset,
+            forceEquipped: false,
+            fnameResolver: raw => raw == 0x1122 ? "StrawHat" : "None");
+
+        Assert.NotNull(parsed);
+        Assert.Equal("StrawHat", parsed!.RowName);
+        Assert.Equal(3, parsed.Count);
+        Assert.Equal(87.5f, parsed.Condition);
+        Assert.True(parsed.IsEquipped);
+
+        ulong noneKey = 0x9999;
+        MemoryMarshal.Write(structBytes.AsSpan(itemIdOffset, 8), in noneKey);
+        InventoryStack? noneParsed = InventoryService.ParseItemInventoryStructBytes(
+            structBytes,
+            itemIdOffset: itemIdOffset,
+            itemIdSize: 8,
+            countOffset: countOffset,
+            conditionOffset: conditionOffset,
+            equippedOffset: equippedOffset,
+            forceEquipped: false,
+            fnameResolver: raw => raw == 0x1122 ? "StrawHat" : "None");
+        Assert.Null(noneParsed);
+
+        // Verify UFunctionCall testable constructor + TryGetRawBytes + TryReadRawBytesAt
+        const int valueOffset = 8;
+        const int parmsSize = valueOffset + 56;
+        using var call = new UFunctionCall(
+            target: 0x1000,
+            function: 0x2000,
+            parmsSize: parmsSize,
+            returnOffset: -1,
+            propResolver: (string propName, out int offset, out int elementSize) =>
+            {
+                if (propName == "Value")
+                {
+                    offset = valueOffset;
+                    elementSize = 56;
+                    return true;
+                }
+
+                offset = 0;
+                elementSize = 0;
+                return false;
+            },
+            invoker: (_, _, parmsBuffer) =>
+            {
+                var destSpan = new Span<byte>((void*)(parmsBuffer + valueOffset), 56);
+                for (int i = 0; i < destSpan.Length; i++)
+                {
+                    destSpan[i] = (byte)(i + 1);
+                }
+            });
+
+        Assert.True(call.TryInvoke());
+
+        byte[] readBack = new byte[56];
+        Assert.True(call.TryGetRawBytes("Value", readBack, out int bytesCopied));
+        Assert.Equal(56, bytesCopied);
+        for (int i = 0; i < readBack.Length; i++)
+        {
+            Assert.Equal((byte)(i + 1), readBack[i]);
+        }
+
+        byte[] sliceAt = new byte[12];
+        Assert.True(call.TryReadRawBytesAt(valueOffset + 4, sliceAt));
+        for (int i = 0; i < sliceAt.Length; i++)
+        {
+            Assert.Equal((byte)(i + 5), sliceAt[i]);
+        }
+
+        Assert.False(call.TryGetRawBytes("MissingParam", readBack, out int missingCopied));
+        Assert.Equal(0, missingCopied);
+        Assert.False(call.TryReadRawBytesAt(-1, sliceAt));
+        Assert.False(call.TryReadRawBytesAt(parmsSize - 4, sliceAt));
+    }
+
+    [Fact]
+    public void TradeService_PriceMultipliers_ApplyDiscountMarkupClampAndZeroGuards()
+    {
+        Assert.Equal(80f, TradeService.ApplyPriceMultiplier(100f, 0.8f), precision: 4);
+        Assert.Equal(125f, TradeService.ApplyPriceMultiplier(100f, 1.25f), precision: 4);
+        Assert.Equal(0.1f, TradeService.ApplyPriceMultiplier(0.05f, 0.1f), precision: 4);
+        Assert.Equal(0f, TradeService.ApplyPriceMultiplier(0f, 1.5f));
+        Assert.Equal(0f, TradeService.ApplyPriceMultiplier(-10f, 1.5f));
+
+        Assert.Equal(80, TradeService.ApplyPriceMultiplierInt(100, 0.8f));
+        Assert.Equal(125, TradeService.ApplyPriceMultiplierInt(100, 1.25f));
+        Assert.Equal(1, TradeService.ApplyPriceMultiplierInt(1, 0.1f));
+        Assert.Equal(0, TradeService.ApplyPriceMultiplierInt(0, 1.5f));
+        Assert.Equal(0, TradeService.ApplyPriceMultiplierInt(-5, 1.5f));
+    }
+
+    [Fact]
+    public void NpcAnimationService_ExcludesAnimalAndPlayerMontages()
+    {
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Horse_Idle", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Wolf_Attack", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Player_FPP_Wave", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("Boar_Run", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("Bear_Roar", "/Game/Animations/Animals/Bear_Roar"));
+
+        Assert.False(NpcAnimationService.IsExcludedNpcMontage("AM_NPC_Wave", null));
+        Assert.False(NpcAnimationService.IsExcludedNpcMontage("NPC_Greeting_Montage", null));
+
+        Assert.Equal(
+            "NPC_Greet_01",
+            NpcAnimationService.FindBestMontageMatch(
+                new[] { "AM_Player_FPP_Wave", "AM_Horse_Wave", "NPC_Greet_01" },
+                new[] { "Wave", "Greet" }));
     }
 
     [Fact]

@@ -384,7 +384,27 @@ public class ButterServicesTests
             handle.Free();
         }
 
-        // Valid boundaries
+        // Valid boundaries (Day = 0 is valid in UE 4.27 0-based BP_TimeManager_C.Time; NormalizedDay maps 0 -> 1)
+        int[] zeroBasedRaw = { 9, 1, 18, 0, 0, 1 };
+        StGameTime zeroBasedTime;
+        fixed (int* ptr = zeroBasedRaw)
+        {
+            zeroBasedTime = *(StGameTime*)ptr;
+        }
+
+        Assert.True(zeroBasedTime.IsValid);
+        Assert.Equal(0, zeroBasedTime.Day);
+        Assert.Equal(1, zeroBasedTime.NormalizedDay);
+        Assert.Equal(9, zeroBasedTime.Hour);
+        Assert.Equal(1, zeroBasedTime.Minute);
+        Assert.Equal(18, zeroBasedTime.Second);
+        Assert.Equal(0, zeroBasedTime.Season);
+        Assert.Equal(1, zeroBasedTime.Year);
+
+        var dayTwoTime = new StGameTime { Year = 1, Season = 0, Day = 2, Hour = 0, Minute = 0, Second = 0 };
+        Assert.True(dayTwoTime.IsValid);
+        Assert.Equal(2, dayTwoTime.NormalizedDay);
+
         Assert.True(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
         Assert.True(new StGameTime { Year = 10000, Season = 3, Day = 31, Hour = 23, Minute = 59, Second = 59 }.IsValid);
 
@@ -393,7 +413,7 @@ public class ButterServicesTests
         Assert.False(new StGameTime { Year = 10001, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
         Assert.False(new StGameTime { Year = 1, Season = -1, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
         Assert.False(new StGameTime { Year = 1, Season = 4, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
-        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 0, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = -1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
         Assert.False(new StGameTime { Year = 1, Season = 0, Day = 32, Hour = 0, Minute = 0, Second = 0 }.IsValid);
         Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = -1, Minute = 0, Second = 0 }.IsValid);
         Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 24, Minute = 0, Second = 0 }.IsValid);

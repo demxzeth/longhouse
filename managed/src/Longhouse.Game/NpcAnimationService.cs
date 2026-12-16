@@ -1,3 +1,4 @@
+using Longhouse.Core;
 using Longhouse.Interop;
 using Longhouse.UE5;
 
@@ -60,8 +61,40 @@ public sealed class NpcAnimationService : INpcAnimationService
             [NpcEmoteKind.Clap] = ["AM_NPC_Clap", "Clap", "Applaud"]
         };
 
+    private static readonly string[] ExcludedMontageTokens =
+    [
+        "Animal", "Horse", "Mount", "Wolf", "Boar", "Bear", "Deer", "Wisent", "Bison",
+        "Fox", "Rabbit", "Badger", "Moose", "Lynx", "Bird", "Chicken", "Pig", "Sheep",
+        "Goat", "Cow", "Donkey", "Player", "FPP", "1P_", "_1P", "FirstPerson", "Camera"
+    ];
+
+    private readonly ILogger _logger;
     private readonly object _cacheLock = new();
     private readonly List<CachedMontage> _montageCache = new();
+
+    public NpcAnimationService(ILogger? logger = null)
+    {
+        _logger = logger ?? new LonghouseLogger("Longhouse.Game.NpcAnimation");
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if the montage name or full name belongs to an animal, mount, player,
+    /// first-person, or camera montage that is incompatible with NPC skeletal meshes.
+    /// </summary>
+    public static bool IsExcludedNpcMontage(string? name, string? fullName)
+    {
+        for (int i = 0; i < ExcludedMontageTokens.Length; i++)
+        {
+            string token = ExcludedMontageTokens[i];
+            if ((!string.IsNullOrEmpty(name) && name.Contains(token, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(fullName) && fullName.Contains(token, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Selects the best matching montage name from <paramref name="availableNames"/> for the ranked
@@ -78,7 +111,7 @@ public sealed class NpcAnimationService : INpcAnimationService
         var names = new List<string>();
         foreach (string raw in availableNames)
         {
-            if (!string.IsNullOrWhiteSpace(raw))
+            if (!string.IsNullOrWhiteSpace(raw) && !IsExcludedNpcMontage(raw, null))
             {
                 names.Add(raw);
             }
@@ -262,8 +295,11 @@ public sealed class NpcAnimationService : INpcAnimationService
         }
 
         string? matched = FindBestMontageMatch(GetCachedMontageNames(forceRefresh: false), candidates);
-        if (PlayAnimMontageByName(npcActorPtr, matched ?? candidates[0], 1.0f))
+        string targetName = matched ?? candidates[0];
+        _logger.Debug($"PlayEmote: Emote={emote}, NPC=0x{npcActorPtr:X}, Matched=\"{matched ?? "<none>"}\", Target=\"{targetName}\".");
+        if (PlayAnimMontageByName(npcActorPtr, targetName, 1.0f))
         {
+            _logger.Info($"PlayEmote: Emote={emote}, NPC=0x{npcActorPtr:X}, Selected=\"{targetName}\", Outcome=played.");
             return true;
         }
 
@@ -274,10 +310,14 @@ public sealed class NpcAnimationService : INpcAnimationService
             string? refreshedMatch = FindBestMontageMatch(GetCachedMontageNames(forceRefresh: false), candidates);
             if (refreshedMatch != null && !string.Equals(refreshedMatch, matched, StringComparison.OrdinalIgnoreCase))
             {
-                return PlayAnimMontageByName(npcActorPtr, refreshedMatch, 1.0f);
+                _logger.Debug($"PlayEmote: Emote={emote}, NPC=0x{npcActorPtr:X}, Retrying refreshed match \"{refreshedMatch}\".");
+                bool retryOk = PlayAnimMontageByName(npcActorPtr, refreshedMatch, 1.0f);
+                _logger.Info($"PlayEmote: Emote={emote}, NPC=0x{npcActorPtr:X}, Selected=\"{refreshedMatch}\", Outcome={(retryOk ? "played" : "failed")}.");
+                return retryOk;
             }
         }
 
+        _logger.Info($"PlayEmote: Emote={emote}, NPC=0x{npcActorPtr:X}, Selected=\"{targetName}\", Outcome=failed.");
         return false;
     }
 
@@ -296,6 +336,12 @@ public sealed class NpcAnimationService : INpcAnimationService
 
         string trimmed = montageName.Trim();
         var montage = UObject.Find(trimmed);
+        if (montage != null && montage.IsValid && IsExcludedNpcMontage(montage.GetName(), montage.GetFullName()))
+        {
+            _logger.Debug($"PlayAnimMontageByName: Ignoring excluded montage from UObject.Find(\"{trimmed}\"): Name=\"{montage.GetName()}\", FullName=\"{montage.GetFullName()}\".");
+            montage = null;
+        }
+
         if (montage == null || !montage.IsValid)
         {
             montage = ResolveMontageFromCache(trimmed);
@@ -303,10 +349,21 @@ public sealed class NpcAnimationService : INpcAnimationService
 
         if (montage == null || !montage.IsValid)
         {
+            _logger.Debug($"PlayAnimMontageByName: Montage \"{trimmed}\" not found for NPC 0x{npcActorPtr:X}; Outcome=not_found.");
             return false;
         }
 
-        return InvokePlayMontage(npc, montage, Math.Clamp(playRate, 0.1f, 4.0f));
+        string resolvedName = montage.GetName();
+        string resolvedFullName = montage.GetFullName();
+        if (IsExcludedNpcMontage(resolvedName, resolvedFullName))
+        {
+            _logger.Debug($"PlayAnimMontageByName: Rejected excluded montage Name=\"{resolvedName}\", FullName=\"{resolvedFullName}\".");
+            return false;
+        }
+
+        float clampedRate = Math.Clamp(playRate, 0.1f, 4.0f);
+        _logger.Debug($"PlayAnimMontageByName: Selected montage Query=\"{trimmed}\", Name=\"{resolvedName}\", FullName=\"{resolvedFullName}\", PlayRate={clampedRate:0.##}.");
+        return InvokePlayMontage(npc, montage, clampedRate, resolvedName, resolvedFullName);
     }
 
     public bool StopActiveEmote(nint npcActorPtr, float blendOutSeconds = 0.25f)
@@ -448,6 +505,7 @@ public sealed class NpcAnimationService : INpcAnimationService
 
         _montageCache.Clear();
         var instances = UWorldQuery.FindLiveInstances("AnimMontage", persistentLevelOnly: false, maxObjects: 2048);
+        int excludedCount = 0;
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
@@ -463,8 +521,16 @@ public sealed class NpcAnimationService : INpcAnimationService
                 continue;
             }
 
+            if (IsExcludedNpcMontage(name, fullName))
+            {
+                excludedCount++;
+                continue;
+            }
+
             _montageCache.Add(new CachedMontage(inst.Address, name, fullName));
         }
+
+        _logger.Info($"Populated NPC AnimMontage cache: {_montageCache.Count} entries (scanned {instances.Count}, excluded {excludedCount}).");
     }
 
     private static UObject? ValidateCachedEntry(CachedMontage entry)
@@ -508,7 +574,12 @@ public sealed class NpcAnimationService : INpcAnimationService
         return fallback != null && fallback.IsValid ? fallback : null;
     }
 
-    private static bool InvokePlayMontage(UObject npc, UObject montage, float playRate)
+    private bool InvokePlayMontage(
+        UObject npc,
+        UObject montage,
+        float playRate,
+        string montageName,
+        string montageFullName)
     {
         var animInstance = TryGetAnimInstance(npc);
         if (animInstance != null && animInstance.IsValid)
@@ -523,22 +594,64 @@ public sealed class NpcAnimationService : INpcAnimationService
                     .Set<byte>("bStopAllMontages", 1);
                 if (montageCall.TryInvoke())
                 {
-                    if (!montageCall.TryGetResult<float>(out float duration) || duration > 0f)
+                    if (montageCall.TryGetResult<float>(out float duration))
                     {
-                        return true;
+                        if (!float.IsNaN(duration) && duration > 0.0f)
+                        {
+                            _logger.Info($"PlayAnimMontage: Montage_Play accepted Name=\"{montageName}\", FullName=\"{montageFullName}\", Duration={duration:0.###}s, PlayRate={playRate:0.##}, Outcome=accepted.");
+                            return true;
+                        }
+
+                        _logger.Debug($"PlayAnimMontage: Montage_Play rejected Name=\"{montageName}\", FullName=\"{montageFullName}\", Duration={duration:0.###}, Outcome=rejected.");
+                    }
+                    else
+                    {
+                        _logger.Debug($"PlayAnimMontage: Montage_Play rejected Name=\"{montageName}\", FullName=\"{montageFullName}\", Duration=<unavailable>, Outcome=rejected.");
                     }
                 }
+                else
+                {
+                    _logger.Debug($"PlayAnimMontage: Montage_Play TryInvoke failed for Name=\"{montageName}\", FullName=\"{montageFullName}\", Outcome=invoke_failed.");
+                }
             }
+            else
+            {
+                _logger.Debug($"PlayAnimMontage: Montage_Play UFunctionCall invalid on AnimInstance 0x{animInstance.Address:X} for Name=\"{montageName}\", FullName=\"{montageFullName}\".");
+            }
+        }
+        else
+        {
+            _logger.Debug($"PlayAnimMontage: No valid AnimInstance on NPC 0x{npc.Address:X} for Name=\"{montageName}\", FullName=\"{montageFullName}\"; trying PlayAnimMontage fallback.");
         }
 
         using var call = UFunctionCall.Create(npc, "PlayAnimMontage");
         if (!call.IsValid)
         {
+            _logger.Info($"PlayAnimMontage: Fallback npc.PlayAnimMontage unavailable for Name=\"{montageName}\", FullName=\"{montageFullName}\", Outcome=rejected.");
             return false;
         }
 
         call.SetObject("AnimMontage", montage)
             .Set("InPlayRate", playRate);
-        return call.TryInvoke();
+        if (call.TryInvoke())
+        {
+            if (call.TryGetResult<float>(out float fallbackDuration))
+            {
+                if (!float.IsNaN(fallbackDuration) && fallbackDuration > 0.0f)
+                {
+                    _logger.Info($"PlayAnimMontage: Fallback npc.PlayAnimMontage accepted Name=\"{montageName}\", FullName=\"{montageFullName}\", Duration={fallbackDuration:0.###}s, PlayRate={playRate:0.##}, Outcome=accepted.");
+                    return true;
+                }
+
+                _logger.Info($"PlayAnimMontage: Fallback npc.PlayAnimMontage rejected Name=\"{montageName}\", FullName=\"{montageFullName}\", Duration={fallbackDuration:0.###}, Outcome=rejected.");
+                return false;
+            }
+
+            _logger.Info($"PlayAnimMontage: Fallback npc.PlayAnimMontage rejected Name=\"{montageName}\", FullName=\"{montageFullName}\", Duration=<unavailable>, Outcome=rejected.");
+            return false;
+        }
+
+        _logger.Info($"PlayAnimMontage: Fallback npc.PlayAnimMontage TryInvoke failed for Name=\"{montageName}\", FullName=\"{montageFullName}\", Outcome=invoke_failed.");
+        return false;
     }
 }

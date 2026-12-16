@@ -432,7 +432,7 @@ public sealed class GameLifecycleObserver : IDisposable
         {
             year = st.Year;
             season = st.Season;
-            day = st.Day;
+            day = st.NormalizedDay;
             hour = st.Hour;
             minute = st.Minute;
             return true;

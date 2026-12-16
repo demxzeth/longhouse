@@ -108,7 +108,7 @@ public static class LonghouseGameServices
         var inventory = new InventoryService(player, itemCatalog);
         var npcInventory = new NpcInventoryService(itemCatalog);
         var trade = new TradeService(eventBus, hooks, logger);
-        var worldEnv = new WorldEnvironmentService(lifecycle);
+        var worldEnv = new WorldEnvironmentService(lifecycle, eventBus);
         var npc = new NpcService(player, worldEnv, eventBus, hooks, logger);
         var npcNav = new NpcNavigationService(worldEnv, npc);
         var npcCombat = new NpcCombatSupportService(eventBus, hooks, logger);
@@ -140,6 +140,7 @@ public static class LonghouseGameServices
             npc,
             npcCombat,
             dialogueUi,
+            worldEnv,
             crime
         };
 

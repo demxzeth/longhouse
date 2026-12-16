@@ -35,7 +35,9 @@ public sealed record NpcSnapshot(
     string VillageName,
     bool IsPlayerVillager,
     GameVector3 Location,
-    IReadOnlyDictionary<PlayerSkillType, float> Skills);
+    IReadOnlyDictionary<PlayerSkillType, float> Skills,
+    string? PartnerName = null,
+    IReadOnlyList<string>? ChildrenNames = null);
 
 /// <summary>
 /// Event payload emitted when the player gives a gift item to an NPC.
@@ -66,6 +68,9 @@ public interface INpcService
 
     /// <summary>Extracts an NPC snapshot from a live <c>BP_NPC_C</c> actor pointer.</summary>
     NpcSnapshot? GetFromActor(nint npcActorPtr);
+
+    /// <summary>Reads only the NPC's world-space location without scanning world objects or components.</summary>
+    GameVector3? GetActorLocation(nint npcActorPtr);
 
     /// <summary>Searches live NPCs for one matching the given <paramref name="persistentNpcId"/>.</summary>
     NpcSnapshot? FindByPersistentId(string persistentNpcId);
@@ -248,6 +253,32 @@ public sealed class NpcService : INpcService, IDisposable
         return null;
     }
 
+    public GameVector3? GetActorLocation(nint npcActorPtr)
+    {
+        if (!NativeHostBridge.IsInitialized || npcActorPtr == 0)
+        {
+            return null;
+        }
+
+        var npc = new UObject(npcActorPtr);
+        if (!npc.IsValid)
+        {
+            return null;
+        }
+
+        if (UWorldQuery.TryGetActorLocation(npc, out var pos))
+        {
+            return new GameVector3(pos.X, pos.Y, pos.Z);
+        }
+
+        if (npc.TryGetProperty<GameVector3>("Location", out var loc))
+        {
+            return loc;
+        }
+
+        return null;
+    }
+
     public NpcSnapshot? GetFromActor(nint npcActorPtr)
     {
         if (!NativeHostBridge.IsInitialized || npcActorPtr == 0)
@@ -292,6 +323,7 @@ public sealed class NpcService : INpcService, IDisposable
         }
 
         string persistentId = ComputeStablePersistentId(displayName, gender, birthYear);
+        var (partnerName, childrenNames) = ResolveNpcFamily(relComp);
 
         return new NpcSnapshot(
             npcActorPtr,
@@ -306,7 +338,9 @@ public sealed class NpcService : INpcService, IDisposable
             villageName,
             isPlayerVillager,
             loc,
-            skills);
+            skills,
+            partnerName,
+            childrenNames);
     }
 
     public NpcSnapshot? FindByPersistentId(string persistentNpcId)
@@ -627,14 +661,108 @@ public sealed class NpcService : INpcService, IDisposable
         return ReadGender(npc);
     }
 
-    private static int ResolveNpcAge(UObject npc, UObject? statsComp)
+    public static int DecodeRawAge(float floatCandidate, int intCandidate, int defaultAge = 25)
     {
-        if (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<int>("Age", out int compAge))
+        if (!float.IsNaN(floatCandidate) && !float.IsInfinity(floatCandidate) && floatCandidate is >= 0f and <= 150f)
         {
-            return Math.Max(0, compAge);
+            return (int)MathF.Floor(floatCandidate);
         }
 
-        return npc.TryGetProperty<int>("Age", out int age) ? Math.Max(0, age) : 25;
+        if (intCandidate is >= 0 and <= 150)
+        {
+            return intCandidate;
+        }
+
+        return defaultAge;
+    }
+
+    private static int ResolveNpcAge(UObject npc, UObject? statsComp)
+    {
+        if (TryReadFloatAge(statsComp, out int age) || TryReadFloatAge(npc, out age))
+        {
+            return age;
+        }
+
+        if (TryReadIntAge(statsComp, out age) || TryReadIntAge(npc, out age))
+        {
+            return age;
+        }
+
+        return 25;
+    }
+
+    private static bool TryReadFloatAge(UObject? target, out int age)
+    {
+        if (target != null && target.IsValid && target.TryGetProperty<float>("Age", out float floatAge)
+            && !float.IsNaN(floatAge) && !float.IsInfinity(floatAge) && floatAge is >= 0f and <= 150f)
+        {
+            age = (int)MathF.Floor(floatAge);
+            return true;
+        }
+
+        age = 0;
+        return false;
+    }
+
+    private static bool TryReadIntAge(UObject? target, out int age)
+    {
+        if (target != null && target.IsValid && target.TryGetProperty<int>("Age", out int intAge)
+            && intAge is >= 0 and <= 150)
+        {
+            age = intAge;
+            return true;
+        }
+
+        age = 0;
+        return false;
+    }
+
+    private static (string? PartnerName, IReadOnlyList<string> ChildrenNames) ResolveNpcFamily(UObject? relComp)
+    {
+        if (relComp == null || !relComp.IsValid)
+        {
+            return (null, Array.Empty<string>());
+        }
+
+        string? partnerName = null;
+        var partner = relComp.GetObjectProperty("Partner");
+        if (partner != null && partner.IsValid)
+        {
+            string resolved = ResolveNpcDisplayName(partner, GameObjectResolver.GetStatsComponent(partner));
+            if (!GameObjectResolver.IsRawUninitializedNpcName(resolved))
+            {
+                partnerName = resolved;
+            }
+        }
+
+        IReadOnlyList<string> childrenNames = Array.Empty<string>();
+        var children = relComp.GetObjectArray("Children");
+        if (children.Count > 0)
+        {
+            var uniqueNames = new List<string>(children.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < children.Count; i++)
+            {
+                var child = children[i];
+                if (child == null || !child.IsValid)
+                {
+                    continue;
+                }
+
+                string childName = ResolveNpcDisplayName(child, GameObjectResolver.GetStatsComponent(child));
+                if (!GameObjectResolver.IsRawUninitializedNpcName(childName) && seen.Add(childName))
+                {
+                    uniqueNames.Add(childName);
+                }
+            }
+
+            if (uniqueNames.Count > 0)
+            {
+                childrenNames = uniqueNames;
+            }
+        }
+
+        return (partnerName, childrenNames);
     }
 
     private static int ResolveNpcAffection(UObject npc, UObject? relComp)

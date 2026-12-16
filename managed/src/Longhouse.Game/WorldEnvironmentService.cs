@@ -109,9 +109,20 @@ public interface ICrimeService
 /// <summary>
 /// Default implementation of <see cref="IWorldEnvironmentService"/>.
 /// </summary>
-public sealed class WorldEnvironmentService : IWorldEnvironmentService
+public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposable
 {
     private readonly record struct SettlementEntry(string Name, string RussianAlias, GameVector3 Coordinates);
+    private readonly record struct CachedBuildingPos(float X, float Y);
+    private readonly record struct CachedSettlementMarker(string Name, float X, float Y);
+
+    private sealed class SettlementCacheSnapshot
+    {
+        public DateTime CachedAtUtc { get; init; }
+        public CachedBuildingPos[] PlayerBuildings { get; init; } = Array.Empty<CachedBuildingPos>();
+        public string PlayerVillageName { get; init; } = "Player Village";
+        public CachedSettlementMarker[] LiveMarkers { get; init; } = Array.Empty<CachedSettlementMarker>();
+        public string? ActiveMapName { get; init; }
+    }
 
     private static readonly SettlementEntry[] ValleySettlements =
     {
@@ -142,11 +153,47 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService
         "BP_VillageMarker_C"
     };
 
-    private readonly IGameLifecycleService? _lifecycle;
+    private static readonly TimeSpan SettlementCacheTtl = TimeSpan.FromSeconds(20);
 
-    public WorldEnvironmentService(IGameLifecycleService? lifecycle = null)
+    private readonly IGameLifecycleService? _lifecycle;
+    private readonly object _settlementCacheLock = new();
+    private readonly List<IDisposable> _subscriptions = new();
+    private SettlementCacheSnapshot? _settlementCache;
+    private bool _disposed;
+
+    public WorldEnvironmentService(IGameLifecycleService? lifecycle = null, IEventBus? eventBus = null)
     {
         _lifecycle = lifecycle;
+        if (eventBus != null)
+        {
+            _subscriptions.Add(eventBus.Subscribe<SaveLoadedEvent>(_ => InvalidateSettlementCache()));
+            _subscriptions.Add(eventBus.Subscribe<NewCampaignStartedEvent>(_ => InvalidateSettlementCache()));
+        }
+    }
+
+    public void InvalidateSettlementCache()
+    {
+        lock (_settlementCacheLock)
+        {
+            _settlementCache = null;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (var sub in _subscriptions)
+        {
+            sub.Dispose();
+        }
+
+        _subscriptions.Clear();
+        InvalidateSettlementCache();
     }
 
     public GameDateTime GetDateTime()
@@ -162,7 +209,7 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService
                     return new GameDateTime(
                         st.Year,
                         (Season)Math.Clamp(st.Season, 0, 3),
-                        st.Day,
+                        st.NormalizedDay,
                         st.Hour,
                         st.Minute);
                 }
@@ -213,58 +260,103 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService
             return null;
         }
 
-        if (NativeHostBridge.IsInitialized)
+        if (!NativeHostBridge.IsInitialized)
         {
-            float maxRadiusCm = maxRadiusMeters * 100f;
-            float maxRadiusCmSq = maxRadiusCm * maxRadiusCm;
+            return ResolveNearestSettlementFromCoordinates(worldLocation, activeMapHint: null, maxRadiusMeters);
+        }
 
-            // 1) Check player village buildings (BP_MasterBuild_C)
-            foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
+        var cache = GetOrRefreshSettlementCache();
+        float maxRadiusCm = maxRadiusMeters * 100f;
+        float maxRadiusCmSq = maxRadiusCm * maxRadiusCm;
+
+        // 1) Check player village buildings (BP_MasterBuild_C)
+        var buildings = cache.PlayerBuildings;
+        for (int i = 0; i < buildings.Length; i++)
+        {
+            float dx = worldLocation.X - buildings[i].X;
+            float dy = worldLocation.Y - buildings[i].Y;
+            if (dx * dx + dy * dy <= maxRadiusCmSq)
             {
-                if (!UWorldQuery.TryGetActorLocation(building, out var bPos))
-                {
-                    continue;
-                }
-
-                float dx = worldLocation.X - bPos.X;
-                float dy = worldLocation.Y - bPos.Y;
-                if (dx * dx + dy * dy <= maxRadiusCmSq)
-                {
-                    return ReadPlayerVillageName();
-                }
-            }
-
-            // 2) Check any live settlement/village marker actors if present in world
-            string? nearestLiveName = null;
-            float bestLiveDistSq = maxRadiusCmSq;
-            foreach (string markerClass in LiveSettlementClassNames)
-            {
-                foreach (var marker in GameObjectResolver.FindLiveInstances(markerClass))
-                {
-                    if (!UWorldQuery.TryGetActorLocation(marker, out var mPos))
-                    {
-                        continue;
-                    }
-
-                    float dx = worldLocation.X - mPos.X;
-                    float dy = worldLocation.Y - mPos.Y;
-                    float distSq = dx * dx + dy * dy;
-                    if (distSq <= bestLiveDistSq && TryReadSettlementName(marker, out string markerName))
-                    {
-                        bestLiveDistSq = distSq;
-                        nearestLiveName = markerName;
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(nearestLiveName))
-            {
-                return nearestLiveName;
+                return cache.PlayerVillageName;
             }
         }
 
+        // 2) Check any live settlement/village marker actors if present in world
+        string? nearestLiveName = null;
+        float bestLiveDistSq = maxRadiusCmSq;
+        var markers = cache.LiveMarkers;
+        for (int i = 0; i < markers.Length; i++)
+        {
+            float dx = worldLocation.X - markers[i].X;
+            float dy = worldLocation.Y - markers[i].Y;
+            float distSq = dx * dx + dy * dy;
+            if (distSq <= bestLiveDistSq)
+            {
+                bestLiveDistSq = distSq;
+                nearestLiveName = markers[i].Name;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(nearestLiveName))
+        {
+            return nearestLiveName;
+        }
+
         // 3) Fall back to static Valley/Oxbow settlement coordinate lookup
-        return ResolveNearestSettlementFromCoordinates(worldLocation, DetectActiveMapName(), maxRadiusMeters);
+        return ResolveNearestSettlementFromCoordinates(worldLocation, cache.ActiveMapName, maxRadiusMeters);
+    }
+
+    private SettlementCacheSnapshot GetOrRefreshSettlementCache()
+    {
+        var now = DateTime.UtcNow;
+        lock (_settlementCacheLock)
+        {
+            if (_settlementCache != null && now - _settlementCache.CachedAtUtc < SettlementCacheTtl)
+            {
+                return _settlementCache;
+            }
+
+            var refreshed = BuildSettlementCache(now);
+            _settlementCache = refreshed;
+            return refreshed;
+        }
+    }
+
+    private static SettlementCacheSnapshot BuildSettlementCache(DateTime now)
+    {
+        var buildings = new List<CachedBuildingPos>();
+        foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
+        {
+            if (UWorldQuery.TryGetActorLocation(building, out var bPos))
+            {
+                buildings.Add(new CachedBuildingPos(bPos.X, bPos.Y));
+            }
+        }
+
+        string playerVillageName = buildings.Count > 0 ? ReadPlayerVillageName() : "Player Village";
+
+        var markers = new List<CachedSettlementMarker>();
+        foreach (string markerClass in LiveSettlementClassNames)
+        {
+            foreach (var marker in GameObjectResolver.FindLiveInstances(markerClass))
+            {
+                if (UWorldQuery.TryGetActorLocation(marker, out var mPos)
+                    && TryReadSettlementName(marker, out string markerName)
+                    && !string.IsNullOrWhiteSpace(markerName))
+                {
+                    markers.Add(new CachedSettlementMarker(markerName, mPos.X, mPos.Y));
+                }
+            }
+        }
+
+        return new SettlementCacheSnapshot
+        {
+            CachedAtUtc = now,
+            PlayerBuildings = buildings.ToArray(),
+            PlayerVillageName = playerVillageName,
+            LiveMarkers = markers.ToArray(),
+            ActiveMapName = DetectActiveMapName()
+        };
     }
 
     public string? GetCurrentPlayerSettlement()

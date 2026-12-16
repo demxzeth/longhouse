@@ -23,9 +23,11 @@ public struct StGameTime
     public int Day;
     public int Year;
 
+    public int NormalizedDay => Day == 0 ? 1 : Day;
+
     public bool IsValid => Year is >= 1 and <= 10000
         && Season is >= 0 and <= 3
-        && Day is >= 1 and <= 31
+        && Day is >= 0 and <= 31
         && Hour is >= 0 and <= 23
         && Minute is >= 0 and <= 59
         && Second is >= 0 and <= 59;

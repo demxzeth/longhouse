@@ -227,6 +227,44 @@ public sealed unsafe class UFunctionCall : IDisposable
         return true;
     }
 
+    public bool TryGetRawBytes(string? paramName, Span<byte> destination, out int bytesCopied)
+    {
+        bytesCopied = 0;
+        if (!IsValid || _disposed || destination.IsEmpty)
+        {
+            return false;
+        }
+
+        int offset = ResolveResultOffset(paramName, out int elementSize);
+        if (offset < 0 || offset >= _buffer.Length)
+        {
+            return false;
+        }
+
+        int available = _buffer.Length - offset;
+        int limit = elementSize > 0 ? elementSize : destination.Length;
+        int toCopy = Math.Min(destination.Length, Math.Min(limit, available));
+        if (toCopy <= 0)
+        {
+            return false;
+        }
+
+        _buffer.AsSpan(offset, toCopy).CopyTo(destination);
+        bytesCopied = toCopy;
+        return bytesCopied > 0;
+    }
+
+    public bool TryReadRawBytesAt(int offset, Span<byte> destination)
+    {
+        if (!IsValid || _disposed || destination.IsEmpty || offset < 0 || offset > _buffer.Length - destination.Length)
+        {
+            return false;
+        }
+
+        _buffer.AsSpan(offset, destination.Length).CopyTo(destination);
+        return true;
+    }
+
     public UObject? GetObjectResult(string? paramName = null)
     {
         if (TryGetResult<nint>(out nint ptr, paramName) && ptr != 0)

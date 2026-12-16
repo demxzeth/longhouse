@@ -119,21 +119,21 @@ public sealed class NpcNavigationService : INpcNavigationService
             return false;
         }
 
+        bool brainStoppedOrPaused = false;
         var brain = controller.GetObjectProperty("BrainComponent");
         if (brain != null && brain.IsValid)
         {
-            using var call = UFunctionCall.Create(brain, "PauseLogic");
-            if (call.IsValid)
-            {
-                call.SetString("Reason", "LonghouseMod");
-                if (call.TryInvoke())
-                {
-                    return true;
-                }
-            }
+            brainStoppedOrPaused = TryInvokeReasonFunction(brain, "StopLogic", "LonghouseMod")
+                || TryInvokeReasonFunction(brain, "PauseLogic", "LonghouseMod");
         }
 
-        return controller.InvokeNoParams("StopMovement");
+        if (!TryInvokeZeroOrOptionalParams(controller, "K2_ClearFocus"))
+        {
+            TryInvokeZeroOrOptionalParams(controller, "ClearFocus");
+        }
+
+        bool stoppedMovement = controller.InvokeNoParams("StopMovement");
+        return brainStoppedOrPaused || stoppedMovement;
     }
 
     public bool ResumeRoutineAi(nint npcActorPtr)
@@ -150,20 +150,36 @@ public sealed class NpcNavigationService : INpcNavigationService
         }
 
         var brain = controller.GetObjectProperty("BrainComponent");
-        if (brain != null && brain.IsValid)
+        if (brain == null || !brain.IsValid)
         {
-            using var call = UFunctionCall.Create(brain, "ResumeLogic");
-            if (call.IsValid)
-            {
-                call.SetString("Reason", "LonghouseMod");
-                if (call.TryInvoke())
-                {
-                    return true;
-                }
-            }
+            return false;
         }
 
-        return false;
+        return TryInvokeZeroOrOptionalParams(brain, "RestartLogic")
+            || TryInvokeReasonFunction(brain, "ResumeLogic", "LonghouseMod");
+    }
+
+    private static bool TryInvokeReasonFunction(UObject target, string funcName, string reason)
+    {
+        using var call = UFunctionCall.Create(target, funcName);
+        if (!call.IsValid)
+        {
+            return false;
+        }
+
+        call.SetString("Reason", reason);
+        return call.TryInvoke();
+    }
+
+    private static bool TryInvokeZeroOrOptionalParams(UObject target, string funcName)
+    {
+        using var call = UFunctionCall.Create(target, funcName);
+        if (call.IsValid)
+        {
+            return call.TryInvoke();
+        }
+
+        return target.InvokeNoParams(funcName);
     }
 
     public bool FollowActor(
