@@ -26,6 +26,15 @@ public sealed record PlayerWeightSummary(
     float OverloadThresholdKg);
 
 /// <summary>
+/// Summary of the player's current weight, maximum carry capacity, overload threshold, and coin balance.
+/// </summary>
+public sealed record PlayerWeightAndCoins(
+    float CurrentWeightKg,
+    float MaxWeightKg,
+    float OverloadThresholdKg,
+    int Coins);
+
+/// <summary>
 /// Service for querying and mutating the player's coins, inventory items, carry weight,
 /// equipped items, NPC transfers, and village storage deposits.
 /// </summary>
@@ -61,6 +70,12 @@ public interface IInventoryService
     /// <summary>Returns the player's current weight, max weight, and overload threshold in kilograms.</summary>
     PlayerWeightSummary GetPlayerWeightSummary();
 
+    /// <summary>
+    /// Returns the player's current weight, max weight, overload threshold, and coin balance
+    /// using scalar reads without scanning inventory slots.
+    /// </summary>
+    PlayerWeightAndCoins GetPlayerCarryWeightAndCoins();
+
     /// <summary>Returns strictly the items currently equipped or slotted by the player (never backpack items).</summary>
     IReadOnlyList<InventoryStack> GetPlayerEquippedItems();
 
@@ -94,6 +109,7 @@ public sealed class InventoryService : IInventoryService
 
     private const int DefaultItemInventoryStructSize = 56;
     private const int InventoryNewMapElementSize = 32;
+    private static readonly TimeSpan PlayerCacheTtl = TimeSpan.FromSeconds(1.5);
 
     private static readonly ItemInventoryStructSchema DefaultItemInventorySchema = new(
         StructSize: DefaultItemInventoryStructSize,
@@ -110,6 +126,10 @@ public sealed class InventoryService : IInventoryService
 
     private readonly IPlayerService _playerService;
     private readonly IItemCatalogService _catalog;
+    private readonly object _playerCacheLock = new();
+    private (nint InvPtr, IReadOnlyList<InventoryStack> Items, DateTime CachedUtc)? _cachedPlayerItems;
+    private (nint InvPtr, IReadOnlyList<InventoryStack> Items, DateTime CachedUtc)? _cachedPlayerEquipped;
+    private long _playerCacheEpoch;
 
     private sealed record MetadataPropertyEntry(string Name, int Offset, int Size, string? Type);
 
@@ -146,6 +166,19 @@ public sealed class InventoryService : IInventoryService
     {
         _playerService = playerService ?? throw new ArgumentNullException(nameof(playerService));
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
+    }
+
+    /// <summary>
+    /// Invalidates cached player inventory and equipped item snapshots.
+    /// </summary>
+    public void InvalidateCache()
+    {
+        lock (_playerCacheLock)
+        {
+            _playerCacheEpoch++;
+            _cachedPlayerItems = null;
+            _cachedPlayerEquipped = null;
+        }
     }
 
     /// <summary>
@@ -279,30 +312,7 @@ public sealed class InventoryService : IInventoryService
             return 0;
         }
 
-        var inv = GetPlayerInventoryComponent();
-        if (inv != null && inv.IsValid)
-        {
-            foreach (string coinRow in CoinRowNames)
-            {
-                if (TryFindItemCount(inv, coinRow, _catalog, out int rawUnits) && rawUnits > 0)
-                {
-                    return ScaleInternalUnitsToCoins(rawUnits);
-                }
-            }
-
-            if (inv.TryGetProperty<int>("Coins", out int invCoins))
-            {
-                return Math.Max(0, invCoins);
-            }
-        }
-
-        var player = _playerService.GetPlayerCharacter();
-        if (player != null && player.IsValid && player.TryGetProperty<int>("Coins", out int playerCoins))
-        {
-            return Math.Max(0, playerCoins);
-        }
-
-        return 0;
+        return GetPlayerCoinsFromComponent(GetPlayerInventoryComponent());
     }
 
     public bool TryAddPlayerCoins(int amount)
@@ -319,8 +329,14 @@ public sealed class InventoryService : IInventoryService
         }
 
         int scaledUnits = ScaleCoinsToInternalUnits(amount);
-        return TryGiveItemOnComponent(inv, "Coin", scaledUnits, condition: 100f, freshness: 100f, notify: true)
+        bool added = TryGiveItemOnComponent(inv, "Coin", scaledUnits, condition: 100f, freshness: 100f, notify: true)
             || TryGiveItemOnComponent(inv, "Coins", scaledUnits, condition: 100f, freshness: 100f, notify: true);
+        if (added)
+        {
+            InvalidateCache();
+        }
+
+        return added;
     }
 
     public bool TryRemovePlayerCoins(int amount)
@@ -337,7 +353,13 @@ public sealed class InventoryService : IInventoryService
         }
 
         int scaledUnits = ScaleCoinsToInternalUnits(amount);
-        return TryRemoveScaledCoins(inv, scaledUnits, _catalog, notify: true);
+        bool removed = TryRemoveScaledCoins(inv, scaledUnits, _catalog, notify: true);
+        if (removed)
+        {
+            InvalidateCache();
+        }
+
+        return removed;
     }
 
     public IReadOnlyList<InventoryStack> GetPlayerItems()
@@ -353,7 +375,33 @@ public sealed class InventoryService : IInventoryService
             return Array.Empty<InventoryStack>();
         }
 
-        return ReadInventoryStacks(inv, _catalog);
+        long epoch;
+        DateTime now = DateTime.UtcNow;
+        lock (_playerCacheLock)
+        {
+            if (_cachedPlayerItems is { } cached &&
+                cached.InvPtr == inv.Address &&
+                (now - cached.CachedUtc) < PlayerCacheTtl &&
+                NativeHostBridge.GetObjectClass(inv.Address) != 0)
+            {
+                return cached.Items;
+            }
+
+            epoch = _playerCacheEpoch;
+        }
+
+        var rawStacks = ReadInventoryStacks(inv, _catalog);
+        IReadOnlyList<InventoryStack> snapshot = rawStacks is InventoryStack[] arr ? arr : rawStacks.ToArray();
+
+        lock (_playerCacheLock)
+        {
+            if (epoch == _playerCacheEpoch)
+            {
+                _cachedPlayerItems = (inv.Address, snapshot, DateTime.UtcNow);
+            }
+        }
+
+        return snapshot;
     }
 
     public int GetPlayerItemCount(string itemRowNameOrAlias)
@@ -403,14 +451,24 @@ public sealed class InventoryService : IInventoryService
         }
 
         string canonical = ResolveCanonicalRowName(_catalog, itemRowNameOrAlias);
+        bool added;
         if (IsCoinRowName(canonical))
         {
             int scaledUnits = ScaleCoinsToInternalUnits(count);
-            return TryGiveItemOnComponent(inv, "Coin", scaledUnits, condition: 100f, freshness: 100f, notify: true)
+            added = TryGiveItemOnComponent(inv, "Coin", scaledUnits, condition: 100f, freshness: 100f, notify: true)
                 || TryGiveItemOnComponent(inv, "Coins", scaledUnits, condition: 100f, freshness: 100f, notify: true);
         }
+        else
+        {
+            added = TryGiveItemOnComponent(inv, canonical, count, condition: 100f, freshness: 100f, notify: true);
+        }
 
-        return TryGiveItemOnComponent(inv, canonical, count, condition: 100f, freshness: 100f, notify: true);
+        if (added)
+        {
+            InvalidateCache();
+        }
+
+        return added;
     }
 
     public bool TryTakeItemFromPlayer(string itemRowNameOrAlias, int count = 1)
@@ -427,70 +485,59 @@ public sealed class InventoryService : IInventoryService
         }
 
         string canonical = ResolveCanonicalRowName(_catalog, itemRowNameOrAlias);
+        bool removed;
         if (IsCoinRowName(canonical))
         {
             int scaledUnits = ScaleCoinsToInternalUnits(count);
-            return TryRemoveScaledCoins(inv, scaledUnits, _catalog, notify: true);
+            removed = TryRemoveScaledCoins(inv, scaledUnits, _catalog, notify: true);
+        }
+        else
+        {
+            removed = TryTakeItemOnComponent(inv, canonical, count, notify: true);
         }
 
-        return TryTakeItemOnComponent(inv, canonical, count, notify: true);
+        if (removed)
+        {
+            InvalidateCache();
+        }
+
+        return removed;
     }
 
     public float GetPlayerCurrentWeightKg()
     {
         var inv = GetPlayerInventoryComponent();
-        if (inv != null && inv.IsValid)
-        {
-            if (inv.TryGetProperty<float>("CurrentTotalWeightOfInventory", out float totalWeight))
-            {
-                return Math.Max(0f, totalWeight);
-            }
-
-            if (inv.TryGetProperty<float>("CurrentWeight", out float w))
-            {
-                return Math.Max(0f, w);
-            }
-        }
-
-        return Math.Max(0f, _playerService.GetSnapshot()?.CurrentWeightKg ?? 0f);
+        return TryReadCurrentWeightKg(inv, out float current)
+            ? current
+            : Math.Max(0f, _playerService.GetSnapshot()?.CurrentWeightKg ?? 0f);
     }
 
     public float GetPlayerMaxWeightKg()
     {
         var inv = GetPlayerInventoryComponent();
-        if (inv != null && inv.IsValid)
-        {
-            if (inv.TryGetProperty<float>("FinalOverloadWeight", out float finalOverload))
-            {
-                return Math.Max(0f, finalOverload);
-            }
-
-            if (inv.TryGetProperty<float>("BaseFinalOverloadWeight", out float baseFinalOverload))
-            {
-                return Math.Max(0f, baseFinalOverload);
-            }
-
-            if (inv.TryGetProperty<float>("MaxWeight", out float maxW))
-            {
-                return Math.Max(0f, maxW);
-            }
-        }
-
-        return Math.Max(0f, _playerService.GetSnapshot()?.MaxWeightKg ?? 0f);
+        return TryReadMaxWeightKg(inv, out float max)
+            ? max
+            : Math.Max(0f, _playerService.GetSnapshot()?.MaxWeightKg ?? 0f);
     }
 
     public PlayerWeightSummary GetPlayerWeightSummary()
-    {
-        var inv = GetPlayerInventoryComponent();
-        float current = GetPlayerCurrentWeightKg();
-        float max = GetPlayerMaxWeightKg();
-        float overload = inv != null && inv.IsValid && inv.TryGetProperty<float>("InitialOverloadWeight", out float io)
-            ? Math.Max(0f, io)
-            : (inv != null && inv.IsValid && inv.TryGetProperty<float>("BaseInitialOverloadWeight", out float bio)
-                ? Math.Max(0f, bio)
-                : max);
+        => ReadPlayerWeightSummary(GetPlayerInventoryComponent());
 
-        return new PlayerWeightSummary(current, max, overload);
+    public PlayerWeightAndCoins GetPlayerCarryWeightAndCoins()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return new PlayerWeightAndCoins(0f, 0f, 0f, 0);
+        }
+
+        var inv = GetPlayerInventoryComponent();
+        var summary = ReadPlayerWeightSummary(inv);
+        int coins = GetPlayerCoinsFromComponent(inv);
+        return new PlayerWeightAndCoins(
+            summary.CurrentWeightKg,
+            summary.MaxWeightKg,
+            summary.OverloadThresholdKg,
+            coins);
     }
 
     public IReadOnlyList<InventoryStack> GetPlayerEquippedItems()
@@ -505,6 +552,32 @@ public sealed class InventoryService : IInventoryService
         if ((player == null || !player.IsValid) && (inv == null || !inv.IsValid))
         {
             return Array.Empty<InventoryStack>();
+        }
+
+        nint cacheKey = inv != null && inv.IsValid ? inv.Address : player!.Address;
+        long epoch;
+        IReadOnlyList<InventoryStack>? warmItemsCache = null;
+        DateTime now = DateTime.UtcNow;
+        lock (_playerCacheLock)
+        {
+            if (_cachedPlayerEquipped is { } cached &&
+                cached.InvPtr == cacheKey &&
+                (now - cached.CachedUtc) < PlayerCacheTtl &&
+                NativeHostBridge.GetObjectClass(cacheKey) != 0)
+            {
+                return cached.Items;
+            }
+
+            if (_cachedPlayerItems is { } itemsCached &&
+                inv != null &&
+                inv.IsValid &&
+                itemsCached.InvPtr == inv.Address &&
+                (now - itemsCached.CachedUtc) < PlayerCacheTtl)
+            {
+                warmItemsCache = itemsCached.Items;
+            }
+
+            epoch = _playerCacheEpoch;
         }
 
         var result = new List<InventoryStack>();
@@ -526,20 +599,7 @@ public sealed class InventoryService : IInventoryService
             }
         }
 
-        // 1. Equipped stacks already flagged on the inventory list (preserves richest metadata).
-        IReadOnlyList<InventoryStack> allPlayerItems = inv != null && inv.IsValid
-            ? ReadInventoryStacks(inv, _catalog)
-            : Array.Empty<InventoryStack>();
-
-        foreach (var stack in allPlayerItems)
-        {
-            if (stack.IsEquipped)
-            {
-                AddUnique(stack);
-            }
-        }
-
-        // 2. Currently held/equipped item via InventoryComponent_C.GetCurrentlyEquippedItem (and property fallback).
+        // 1. Currently held/equipped item via InventoryComponent_C.GetCurrentlyEquippedItem (and property fallback).
         if (inv != null && inv.IsValid)
         {
             CollectFromCurrentlyEquippedItem(inv, AddUnique);
@@ -553,7 +613,7 @@ public sealed class InventoryService : IInventoryService
             CollectFromObjectPropertyItem(player, "CurrentlyEquippedItem", AddUnique);
         }
 
-        // 3. ArmorCharacter / ArmorParams / FindArmor (slots 0..9).
+        // 2. ArmorCharacter / ArmorParams / FindArmor (slots 0..9).
         if (player != null && player.IsValid)
         {
             CollectArmorItems(player, AddUnique);
@@ -566,18 +626,30 @@ public sealed class InventoryService : IInventoryService
             CollectFromFindArmor(inv, AddUnique);
         }
 
-        // 4. QuickSlots (supports struct arrays, UObject* arrays, or inventory index arrays).
+        // 3. QuickSlots (reads only QuickSlots entries or exact indexed slots without scanning backpack).
         if (inv != null && inv.IsValid)
         {
-            CollectQuickSlots(inv, allPlayerItems, AddUnique);
+            CollectQuickSlots(inv, inv, warmItemsCache, AddUnique);
         }
 
         if (player != null && player.IsValid)
         {
-            CollectQuickSlots(player, allPlayerItems, AddUnique);
+            CollectQuickSlots(player, inv, warmItemsCache, AddUnique);
         }
 
-        return result;
+        IReadOnlyList<InventoryStack> snapshot = result.Count == 0
+            ? Array.Empty<InventoryStack>()
+            : result.ToArray();
+
+        lock (_playerCacheLock)
+        {
+            if (epoch == _playerCacheEpoch)
+            {
+                _cachedPlayerEquipped = (cacheKey, snapshot, DateTime.UtcNow);
+            }
+        }
+
+        return snapshot;
     }
 
     public bool TryTransferItemBetweenPlayerAndNpc(nint npcActorPtr, string itemRowNameOrAlias, int count, bool playerToNpc)
@@ -643,9 +715,13 @@ public sealed class InventoryService : IInventoryService
         if (!gave)
         {
             TryGiveItemOnComponent(sourceInv, transferItemId, transferUnits, condition: 100f, freshness: 100f, notify: false);
+            InvalidateCache();
+            NpcInventoryService.NotifyActorInventoryMutated(npcActorPtr);
             return false;
         }
 
+        InvalidateCache();
+        NpcInventoryService.NotifyActorInventoryMutated(npcActorPtr);
         return true;
     }
 
@@ -670,7 +746,13 @@ public sealed class InventoryService : IInventoryService
         }
 
         string canonical = ResolveCanonicalRowName(_catalog, itemRowNameOrAlias);
-        return storage.InvokeWithFText("AddItemByName", $"{canonical}:{count}");
+        bool deposited = storage.InvokeWithFText("AddItemByName", $"{canonical}:{count}");
+        if (deposited)
+        {
+            InvalidateCache();
+        }
+
+        return deposited;
     }
 
     internal static UObject? ResolveInventoryComponent(UObject? actor)
@@ -902,6 +984,108 @@ public sealed class InventoryService : IInventoryService
 
         matchedCoinRow = string.Empty;
         balanceKnownInsufficient = anyReadable;
+        return false;
+    }
+
+    private int GetPlayerCoinsFromComponent(UObject? inv)
+    {
+        if (inv != null && inv.IsValid)
+        {
+            foreach (string coinRow in CoinRowNames)
+            {
+                if (TryFindItemCount(inv, coinRow, _catalog, out int rawUnits) && rawUnits > 0)
+                {
+                    return ScaleInternalUnitsToCoins(rawUnits);
+                }
+            }
+
+            if (inv.TryGetProperty<int>("Coins", out int invCoins))
+            {
+                return Math.Max(0, invCoins);
+            }
+        }
+
+        var player = _playerService.GetPlayerCharacter();
+        if (player != null && player.IsValid && player.TryGetProperty<int>("Coins", out int playerCoins))
+        {
+            return Math.Max(0, playerCoins);
+        }
+
+        return 0;
+    }
+
+    private PlayerWeightSummary ReadPlayerWeightSummary(UObject? inv)
+    {
+        bool hasCurrent = TryReadCurrentWeightKg(inv, out float current);
+        bool hasMax = TryReadMaxWeightKg(inv, out float max);
+        if (!hasCurrent || !hasMax)
+        {
+            var snap = _playerService.GetSnapshot();
+            if (!hasCurrent)
+            {
+                current = Math.Max(0f, snap?.CurrentWeightKg ?? 0f);
+            }
+
+            if (!hasMax)
+            {
+                max = Math.Max(0f, snap?.MaxWeightKg ?? 0f);
+            }
+        }
+
+        float overload = inv != null && inv.IsValid && inv.TryGetProperty<float>("InitialOverloadWeight", out float io)
+            ? Math.Max(0f, io)
+            : (inv != null && inv.IsValid && inv.TryGetProperty<float>("BaseInitialOverloadWeight", out float bio)
+                ? Math.Max(0f, bio)
+                : max);
+
+        return new PlayerWeightSummary(current, max, overload);
+    }
+
+    private static bool TryReadCurrentWeightKg(UObject? inv, out float currentWeightKg)
+    {
+        if (inv != null && inv.IsValid)
+        {
+            if (inv.TryGetProperty<float>("CurrentTotalWeightOfInventory", out float totalWeight))
+            {
+                currentWeightKg = Math.Max(0f, totalWeight);
+                return true;
+            }
+
+            if (inv.TryGetProperty<float>("CurrentWeight", out float w))
+            {
+                currentWeightKg = Math.Max(0f, w);
+                return true;
+            }
+        }
+
+        currentWeightKg = 0f;
+        return false;
+    }
+
+    private static bool TryReadMaxWeightKg(UObject? inv, out float maxWeightKg)
+    {
+        if (inv != null && inv.IsValid)
+        {
+            if (inv.TryGetProperty<float>("FinalOverloadWeight", out float finalOverload))
+            {
+                maxWeightKg = Math.Max(0f, finalOverload);
+                return true;
+            }
+
+            if (inv.TryGetProperty<float>("BaseFinalOverloadWeight", out float baseFinalOverload))
+            {
+                maxWeightKg = Math.Max(0f, baseFinalOverload);
+                return true;
+            }
+
+            if (inv.TryGetProperty<float>("MaxWeight", out float maxW))
+            {
+                maxWeightKg = Math.Max(0f, maxW);
+                return true;
+            }
+        }
+
+        maxWeightKg = 0f;
         return false;
     }
 
@@ -1221,21 +1405,8 @@ public sealed class InventoryService : IInventoryService
         return result;
     }
 
-    private static List<InventoryStack> ReadRawStructArray(
-        UObject target,
-        string propName,
-        int count,
-        int elemSize,
-        nint innerUStruct,
-        IItemCatalogService catalog,
-        bool forceEquipped)
+    private static ItemInventoryStructSchema ResolveStructArrayLayout(nint innerUStruct)
     {
-        var result = new List<InventoryStack>();
-        if (innerUStruct == 0 || elemSize < 16 || count <= 0)
-        {
-            return result;
-        }
-
         var schema = innerUStruct != 0 ? GetOrParseStructSchema(innerUStruct) : DefaultItemInventorySchema;
         int idOffset = schema.ItemIdOffset;
         int idSize = schema.ItemIdSize;
@@ -1268,6 +1439,25 @@ public sealed class InventoryService : IInventoryService
             eqOffset = exactEqOff;
         }
 
+        return new ItemInventoryStructSchema(schema.StructSize, idOffset, idSize, countOffset, condOffset, eqOffset);
+    }
+
+    private static List<InventoryStack> ReadRawStructArray(
+        UObject target,
+        string propName,
+        int count,
+        int elemSize,
+        nint innerUStruct,
+        IItemCatalogService catalog,
+        bool forceEquipped)
+    {
+        var result = new List<InventoryStack>();
+        if (innerUStruct == 0 || elemSize < 16 || count <= 0)
+        {
+            return result;
+        }
+
+        var layout = ResolveStructArrayLayout(innerUStruct);
         byte[] buffer = new byte[elemSize];
         for (int i = 0; i < count; i++)
         {
@@ -1278,11 +1468,11 @@ public sealed class InventoryService : IInventoryService
 
             var stack = ParseItemInventoryStructBytes(
                 buffer,
-                idOffset,
-                idSize,
-                countOffset,
-                condOffset,
-                eqOffset,
+                layout.ItemIdOffset,
+                layout.ItemIdSize,
+                layout.CountOffset,
+                layout.ConditionOffset,
+                layout.EquippedOffset,
                 forceEquipped,
                 fnameResolver: null,
                 catalog: catalog);
@@ -1797,7 +1987,8 @@ public sealed class InventoryService : IInventoryService
 
     private void CollectQuickSlots(
         UObject target,
-        IReadOnlyList<InventoryStack> allPlayerItems,
+        UObject? inv,
+        IReadOnlyList<InventoryStack>? warmItemsCache,
         Action<InventoryStack> addUnique)
     {
         bool hasElemInfo = target.TryGetArrayElementInfo("QuickSlots", out int elemSize, out _);
@@ -1809,18 +2000,50 @@ public sealed class InventoryService : IInventoryService
 
         if (hasElemInfo && elemSize == 4)
         {
-            Span<byte> buf = stackalloc byte[4];
+            CollectQuickSlotsByIndex(target, count, inv, warmItemsCache, addUnique);
+            return;
+        }
+
+        if (hasElemInfo && elemSize == 8)
+        {
+            var itemObjects = target.GetObjectArray("QuickSlots");
+            if (itemObjects.Count > 0)
+            {
+                foreach (var itemObj in itemObjects)
+                {
+                    if (IsPlausibleUserPointer(itemObj.Address) &&
+                        NativeHostBridge.GetObjectClass(itemObj.Address) != 0)
+                    {
+                        var stack = ReadStackFromUObject(itemObj, _catalog, forceEquipped: true);
+                        if (stack != null)
+                        {
+                            addUnique(stack);
+                        }
+                    }
+                }
+
+                return;
+            }
+
+            Span<byte> buf8 = stackalloc byte[8];
             for (int i = 0; i < count; i++)
             {
-                if (!target.TryReadArrayElementRaw("QuickSlots", i, buf))
+                if (!target.TryReadArrayElementRaw("QuickSlots", i, buf8))
                 {
                     continue;
                 }
 
-                int idx = MemoryMarshal.Read<int>(buf);
-                if (idx >= 0 && idx < allPlayerItems.Count)
+                ulong rawFName = MemoryMarshal.Read<ulong>(buf8);
+                if (rawFName == 0)
                 {
-                    addUnique(allPlayerItems[idx] with { IsEquipped = true });
+                    continue;
+                }
+
+                string rowName = new FName(rawFName).ToString();
+                if (!string.IsNullOrWhiteSpace(rowName) &&
+                    !string.Equals(rowName, "None", StringComparison.OrdinalIgnoreCase))
+                {
+                    addUnique(BuildStackFromRowName(rowName, 1, 100f, equipped: true, _catalog));
                 }
             }
 
@@ -1831,6 +2054,119 @@ public sealed class InventoryService : IInventoryService
         {
             addUnique(stack);
         }
+    }
+
+    private void CollectQuickSlotsByIndex(
+        UObject target,
+        int quickSlotCount,
+        UObject? inv,
+        IReadOnlyList<InventoryStack>? warmItemsCache,
+        Action<InventoryStack> addUnique)
+    {
+        UObject? arraySource = null;
+        string arrayPropName = string.Empty;
+        int arrayCount = 0;
+        int itemElemSize = 0;
+        nint itemInnerUStruct = 0;
+
+        if (inv != null && inv.IsValid &&
+            TryFindIndexableItemsArray(inv, out arrayPropName, out arrayCount, out itemElemSize, out itemInnerUStruct))
+        {
+            arraySource = inv;
+        }
+        else if (TryFindIndexableItemsArray(target, out arrayPropName, out arrayCount, out itemElemSize, out itemInnerUStruct))
+        {
+            arraySource = target;
+        }
+
+        ItemInventoryStructSchema? structLayout = arraySource != null && itemElemSize >= 16 && itemInnerUStruct != 0
+            ? ResolveStructArrayLayout(itemInnerUStruct)
+            : null;
+        byte[]? structBuf = structLayout != null ? new byte[itemElemSize] : null;
+        Span<byte> idxBuf = stackalloc byte[4];
+        Span<byte> ptrBuf = stackalloc byte[nint.Size];
+
+        for (int i = 0; i < quickSlotCount; i++)
+        {
+            if (!target.TryReadArrayElementRaw("QuickSlots", i, idxBuf))
+            {
+                continue;
+            }
+
+            int idx = MemoryMarshal.Read<int>(idxBuf);
+            if (idx < 0)
+            {
+                continue;
+            }
+
+            if (arraySource != null && idx < arrayCount)
+            {
+                if (structLayout != null && structBuf != null)
+                {
+                    if (arraySource.TryReadArrayElementRaw(arrayPropName, idx, structBuf))
+                    {
+                        var stack = ParseItemInventoryStructBytes(
+                            structBuf,
+                            structLayout.ItemIdOffset,
+                            structLayout.ItemIdSize,
+                            structLayout.CountOffset,
+                            structLayout.ConditionOffset,
+                            structLayout.EquippedOffset,
+                            forceEquipped: true,
+                            fnameResolver: null,
+                            catalog: _catalog);
+                        if (stack != null)
+                        {
+                            addUnique(stack);
+                        }
+                    }
+                }
+                else if (itemElemSize == nint.Size &&
+                         arraySource.TryReadArrayElementRaw(arrayPropName, idx, ptrBuf))
+                {
+                    nint objPtr = MemoryMarshal.Read<nint>(ptrBuf);
+                    if (IsPlausibleUserPointer(objPtr) && NativeHostBridge.GetObjectClass(objPtr) != 0)
+                    {
+                        var stack = ReadStackFromUObject(new UObject(objPtr), _catalog, forceEquipped: true);
+                        if (stack != null)
+                        {
+                            addUnique(stack);
+                        }
+                    }
+                }
+            }
+            else if (warmItemsCache != null && idx < warmItemsCache.Count)
+            {
+                addUnique(warmItemsCache[idx] with { IsEquipped = true });
+            }
+        }
+    }
+
+    private static bool TryFindIndexableItemsArray(
+        UObject candidate,
+        out string propName,
+        out int arrayCount,
+        out int elemSize,
+        out nint innerUStruct)
+    {
+        foreach (string candidateProp in new[] { "Items", "Inventory_New" })
+        {
+            int count = candidate.GetArrayCount(candidateProp);
+            if (count > 0 &&
+                candidate.TryGetArrayElementInfo(candidateProp, out elemSize, out innerUStruct) &&
+                ((elemSize >= 16 && innerUStruct != 0) || elemSize == nint.Size))
+            {
+                propName = candidateProp;
+                arrayCount = count;
+                return true;
+            }
+        }
+
+        propName = string.Empty;
+        arrayCount = 0;
+        elemSize = 0;
+        innerUStruct = 0;
+        return false;
     }
 
     private static bool TryResolveFirstField(nint ustruct, string[] candidateNames, out int offset, out int elementSize)

@@ -49,12 +49,31 @@ public interface IItemCatalogService
 /// </summary>
 public sealed class ItemCatalogService : IItemCatalogService
 {
+    private static readonly TimeSpan DataTableNegativeCacheTtl = TimeSpan.FromSeconds(30);
+
     private readonly ConcurrentDictionary<string, ItemDefinition> _byRowName = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _aliasToRowName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _normalizedDisplayNameToRow = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _missingRows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _dtCacheLock = new();
+    private readonly Dictionary<string, (nint Address, DateTime CheckedUtc)> _dtCache = new(StringComparer.OrdinalIgnoreCase);
 
     public ItemCatalogService()
     {
         SeedDefaultCatalog();
+    }
+
+    /// <summary>
+    /// Clears cached live <c>UDataTable</c> pointers and negative row lookup misses.
+    /// </summary>
+    public void InvalidateLiveCache()
+    {
+        lock (_dtCacheLock)
+        {
+            _dtCache.Clear();
+        }
+
+        _missingRows.Clear();
     }
 
     public IReadOnlyList<ItemDefinition> GetAllItems()
@@ -97,22 +116,18 @@ public sealed class ItemCatalogService : IItemCatalogService
         }
 
         string normalized = NormalizeKey(trimmed);
-        if (_aliasToRowName.TryGetValue(trimmed, out var mappedRow) ||
-            _aliasToRowName.TryGetValue(normalized, out mappedRow))
+        if ((_aliasToRowName.TryGetValue(trimmed, out var mappedRow) ||
+             (!string.IsNullOrEmpty(normalized) && _aliasToRowName.TryGetValue(normalized, out mappedRow))) &&
+            _byRowName.TryGetValue(mappedRow, out var aliased))
         {
-            if (_byRowName.TryGetValue(mappedRow, out var aliased))
-            {
-                return aliased;
-            }
+            return aliased;
         }
 
-        foreach (var item in _byRowName.Values)
+        if ((_normalizedDisplayNameToRow.TryGetValue(trimmed, out var displayRow) ||
+             (!string.IsNullOrEmpty(normalized) && _normalizedDisplayNameToRow.TryGetValue(normalized, out displayRow))) &&
+            _byRowName.TryGetValue(displayRow, out var byDisplay))
         {
-            if (string.Equals(item.DisplayName, trimmed, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(NormalizeKey(item.DisplayName), normalized, StringComparison.OrdinalIgnoreCase))
-            {
-                return item;
-            }
+            return byDisplay;
         }
 
         if (TryProbeLiveDataTableRow("DT_Items", trimmed, out var liveItem))
@@ -134,7 +149,15 @@ public sealed class ItemCatalogService : IItemCatalogService
         string cleanAlias = alias.Trim();
         string cleanRow = rowName.Trim();
         _aliasToRowName[cleanAlias] = cleanRow;
-        _aliasToRowName[NormalizeKey(cleanAlias)] = cleanRow;
+
+        string normalizedAlias = NormalizeKey(cleanAlias);
+        if (!string.IsNullOrEmpty(normalizedAlias))
+        {
+            _aliasToRowName[normalizedAlias] = cleanRow;
+        }
+
+        _missingRows.TryRemove(MakeMissingRowKey("DT_Items", cleanAlias), out _);
+        _missingRows.TryRemove(MakeMissingRowKey("DT_Items", cleanRow), out _);
     }
 
     public void RegisterItem(ItemDefinition item)
@@ -147,11 +170,21 @@ public sealed class ItemCatalogService : IItemCatalogService
 
         string rowKey = item.RowName.Trim();
         _byRowName[rowKey] = item;
+        _missingRows.TryRemove(MakeMissingRowKey("DT_Items", rowKey), out _);
 
         RegisterAlias(rowKey, rowKey);
         if (!string.IsNullOrWhiteSpace(item.DisplayName))
         {
-            RegisterAlias(item.DisplayName, rowKey);
+            string cleanDisplay = item.DisplayName.Trim();
+            _normalizedDisplayNameToRow[cleanDisplay] = rowKey;
+
+            string normalizedDisplay = NormalizeKey(cleanDisplay);
+            if (!string.IsNullOrEmpty(normalizedDisplay))
+            {
+                _normalizedDisplayNameToRow[normalizedDisplay] = rowKey;
+            }
+
+            RegisterAlias(cleanDisplay, rowKey);
         }
 
         if (item.Aliases != null)
@@ -165,6 +198,8 @@ public sealed class ItemCatalogService : IItemCatalogService
 
     public int RefreshFromDataTable(string dataTableName = "DT_Items")
     {
+        InvalidateLiveCache();
+
         if (!NativeHostBridge.IsInitialized || string.IsNullOrWhiteSpace(dataTableName))
         {
             return 0;
@@ -188,37 +223,71 @@ public sealed class ItemCatalogService : IItemCatalogService
         return verified;
     }
 
-    private static UObject? FindDataTableObject(string dataTableName)
+    private UObject? FindDataTableObject(string dataTableName)
     {
-        if (!NativeHostBridge.IsInitialized)
+        if (!NativeHostBridge.IsInitialized || string.IsNullOrWhiteSpace(dataTableName))
         {
             return null;
         }
 
-        return UObject.Find($"/Game/Blueprints/DataTables/{dataTableName}.{dataTableName}")
-            ?? UObject.Find(dataTableName);
+        string dtKey = dataTableName.Trim();
+        DateTime now = DateTime.UtcNow;
+
+        lock (_dtCacheLock)
+        {
+            if (_dtCache.TryGetValue(dtKey, out var cached))
+            {
+                if (cached.Address != 0)
+                {
+                    if (NativeHostBridge.GetObjectClass(cached.Address) != 0)
+                    {
+                        return new UObject(cached.Address);
+                    }
+                }
+                else if ((now - cached.CheckedUtc) < DataTableNegativeCacheTtl)
+                {
+                    return null;
+                }
+            }
+
+            var found = UObject.Find($"/Game/Blueprints/DataTables/{dtKey}.{dtKey}")
+                ?? UObject.Find(dtKey);
+            nint resolvedPtr = found != null && found.IsValid && NativeHostBridge.GetObjectClass(found.Address) != 0
+                ? found.Address
+                : 0;
+            _dtCache[dtKey] = (resolvedPtr, now);
+            return resolvedPtr != 0 ? new UObject(resolvedPtr) : null;
+        }
     }
 
-    private static bool TryProbeLiveDataTableRow(string dataTableName, string rowName, out ItemDefinition definition)
+    private bool TryProbeLiveDataTableRow(string dataTableName, string rowName, out ItemDefinition definition)
     {
         definition = null!;
-        if (!NativeHostBridge.IsInitialized)
+        if (!NativeHostBridge.IsInitialized || string.IsNullOrWhiteSpace(dataTableName) || string.IsNullOrWhiteSpace(rowName))
         {
             return false;
         }
 
-        var dt = FindDataTableObject(dataTableName);
+        string cleanDt = dataTableName.Trim();
+        string cleanRow = rowName.Trim();
+        string missKey = MakeMissingRowKey(cleanDt, cleanRow);
+        if (_missingRows.ContainsKey(missKey))
+        {
+            return false;
+        }
+
+        var dt = FindDataTableObject(cleanDt);
         if (dt == null || !dt.IsValid)
         {
             return false;
         }
 
         // Verify row presence via native UDataTable::FindRow (TryFindDataTableRow).
-        if (dt.TryFindDataTableRow(rowName, out nint rowDataPtr, out _) && rowDataPtr != 0)
+        if (dt.TryFindDataTableRow(cleanRow, out nint rowDataPtr, out _) && rowDataPtr != 0)
         {
             definition = new ItemDefinition(
-                RowName: rowName,
-                DisplayName: rowName,
+                RowName: cleanRow,
+                DisplayName: cleanRow,
                 Category: "DataTable",
                 WeightKg: 0.1f,
                 BasePrice: 1,
@@ -227,8 +296,12 @@ public sealed class ItemCatalogService : IItemCatalogService
             return true;
         }
 
+        _missingRows.TryAdd(missKey, 0);
         return false;
     }
+
+    private static string MakeMissingRowKey(string dataTableName, string rowName)
+        => $"{dataTableName}:{rowName}";
 
     private static string NormalizeKey(string text)
     {

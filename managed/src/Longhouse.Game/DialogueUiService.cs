@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Longhouse.Core;
 using Longhouse.Interop;
 using Longhouse.Patching;
@@ -14,6 +15,15 @@ public sealed record CustomDialogueOption(
     int Priority,
     Action<nint> OnSelected,
     Func<nint, bool>? IsVisible = null);
+
+/// <summary>
+/// A menu item displayed inside a custom vertical dialogue submenu via <see cref="IDialogueUiService.ShowCustomDialogueOptions"/>.
+/// </summary>
+public sealed record CustomDialogueMenuItem(
+    string Id,
+    string Label,
+    Action<nint> OnSelected,
+    bool IsInteractive = true);
 
 /// <summary>
 /// Snapshot of a vanilla reply entry currently displayed in <c>UI_Dialogue_C</c>.
@@ -63,6 +73,38 @@ public interface IDialogueUiService
     /// Displays an in-game HUD toast notification when running in-game.
     /// </summary>
     bool ShowHudToast(string title, string message, float durationSeconds = 4.0f);
+
+    /// <summary>
+    /// Creates or updates a top custom <c>UI_Reply_C</c> button in <c>CanvasPanel_0</c> directly above the first
+    /// vanilla reply entry without shifting <c>PlayerResponseVerticalBox</c> indices <c>0..N-1</c>.
+    /// </summary>
+    bool InjectTopDialogueButton(nint dialogueWidgetPtr, string id, string label, Action<nint> onSelected);
+
+    /// <summary>
+    /// Collapses the vanilla <c>PlayerResponseBox</c> and displays a custom vertical menu of <c>UI_Reply_C</c> items.
+    /// </summary>
+    bool ShowCustomDialogueOptions(nint dialogueWidgetPtr, IReadOnlyList<CustomDialogueMenuItem> items);
+
+    /// <summary>
+    /// Removes any active custom dialogue submenu and restores visibility of the vanilla <c>PlayerResponseBox</c>
+    /// and top dialogue button(s).
+    /// </summary>
+    bool RestoreVanillaDialogueOptions(nint dialogueWidgetPtr);
+
+    /// <summary>
+    /// Returns ordered, non-empty texts of vanilla replies from <c>PlayerResponseVerticalBox</c> (skipping injected widgets).
+    /// </summary>
+    IReadOnlyList<string> GetVanillaReplyTexts(nint dialogueWidgetPtr);
+
+    /// <summary>
+    /// Controls <c>UI_Dialogue_C.IsConfirmBlocked</c> so confirm/space keys do not close dialogue during custom input.
+    /// </summary>
+    bool SuppressVanillaConfirm(nint dialogueWidgetPtr, bool suppress);
+
+    /// <summary>
+    /// Returns <c>true</c> if the active dialogue is with a merchant (by vanilla reply keywords or NPC trade flags/components).
+    /// </summary>
+    bool IsMerchantDialogue(nint dialogueWidgetPtr);
 }
 
 /// <summary>
@@ -108,10 +150,119 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
     private const string ReplyButtonClickedFunctionName =
         "Function /Game/Blueprints/UI/Dialogue/UI_Reply.UI_Reply_C:BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature";
 
+    private const string ReplyButtonHoveredMethodName =
+        "BndEvt__ButtonReply_K2Node_ComponentBoundEvent_0_OnButtonHoverEvent__DelegateSignature";
+
+    private const string ReplyButtonHoveredFunctionName =
+        "Function /Game/Blueprints/UI/Dialogue/UI_Reply.UI_Reply_C:BndEvt__ButtonReply_K2Node_ComponentBoundEvent_0_OnButtonHoverEvent__DelegateSignature";
+
+    private const string DialogueDestructFunctionName =
+        "Function /Game/Blueprints/UI/Dialogue/UI_Dialogue.UI_Dialogue_C:Destruct";
+
+    private const byte SlateVisibilityVisible = 0;
+    private const byte SlateVisibilityCollapsed = 1;
+    private const byte SlateVisibilityHitTestInvisible = 3;
+    private const float ReplyPitchPx = 48f;
+    private const float ReplyRowHeightPx = 44f;
+    private const int IsConfirmBlockedFallbackOffset = 1568;
+
+    private static readonly string[] ReplyAuxiliaryTextFields =
+    {
+        "Number",
+        "TextBlock_122",
+        "T_Coins",
+        "T_Coins_Start",
+        "T_Coins_End"
+    };
+
+    private static readonly string[] ReplyDecorativeSubWidgets =
+    {
+        "SelectedReplyBackgroundSmall",
+        "SelectedReplyBackground",
+        "Img_SelectionIcon_1"
+    };
+
+    private static readonly string[] ReplyButtonSubWidgets =
+    {
+        "Button_52",
+        "ButtonReply"
+    };
+
+    private static readonly string[] MerchantKeywords =
+    {
+        "товар",
+        "торгов",
+        "wares",
+        "trade",
+        "shop",
+        "купить",
+        "продать"
+    };
+
+    private static readonly string[] MerchantComponentProps =
+    {
+        "ShopComponent",
+        "TradeComponent",
+        "MerchantInventory",
+        "VendorInventory"
+    };
+
+    private static readonly string[] MerchantFlagProps =
+    {
+        "bIsMerchant",
+        "IsTrader"
+    };
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UeVector2D
+    {
+        public float X;
+        public float Y;
+
+        public UeVector2D(float x, float y)
+        {
+            X = x;
+            Y = y;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UeAnchors
+    {
+        public UeVector2D Minimum;
+        public UeVector2D Maximum;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UeMargin
+    {
+        public float Left;
+        public float Top;
+        public float Right;
+        public float Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UeAnchorData
+    {
+        public UeMargin Offsets;
+        public UeAnchors Anchors;
+        public UeVector2D Alignment;
+    }
+
+    private sealed record CustomWidgetHandlerEntry(
+        nint DialoguePtr,
+        string Id,
+        Action<nint> OnSelected,
+        bool IsInteractive);
+
     private readonly object _gate = new();
     private readonly List<CustomDialogueOption> _options = new();
     private readonly Dictionary<nint, List<(CustomDialogueOption Option, nint WidgetPtr)>> _injectedWidgets = new();
     private readonly Dictionary<nint, (nint DialogueWidgetPtr, CustomDialogueOption Option)> _injectedByWidget = new();
+    private readonly Dictionary<nint, List<(string Id, nint WidgetPtr)>> _topButtonsByDialogue = new();
+    private readonly Dictionary<nint, List<nint>> _submenuWidgetsByDialogue = new();
+    private readonly Dictionary<nint, CustomWidgetHandlerEntry> _customWidgetHandlers = new();
     private readonly List<IDisposable> _hooks = new();
     private readonly ILogger _logger;
     private bool _disposed;
@@ -124,6 +275,35 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         {
             TryRegisterDialogueHooks(hooks);
         }
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if any vanilla reply text contains a known RU/EN merchant keyword.
+    /// </summary>
+    public static bool ContainsMerchantKeyword(IEnumerable<string> replyTexts)
+    {
+        if (replyTexts == null)
+        {
+            return false;
+        }
+
+        foreach (string text in replyTexts)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+
+            foreach (string keyword in MerchantKeywords)
+            {
+                if (text.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public IDisposable RegisterCustomTopOption(
@@ -216,12 +396,34 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             return Array.Empty<VanillaDialogueReply>();
         }
 
-        HashSet<nint>? injectedSet = null;
+        HashSet<nint>? skipSet = null;
         lock (_gate)
         {
             if (_injectedWidgets.TryGetValue(dialogueWidgetPtr, out var injected))
             {
-                injectedSet = injected.Select(x => x.WidgetPtr).ToHashSet();
+                skipSet ??= new HashSet<nint>();
+                foreach (var (_, wPtr) in injected)
+                {
+                    skipSet.Add(wPtr);
+                }
+            }
+
+            if (_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var topButtons))
+            {
+                skipSet ??= new HashSet<nint>();
+                foreach (var (_, wPtr) in topButtons)
+                {
+                    skipSet.Add(wPtr);
+                }
+            }
+
+            if (_submenuWidgetsByDialogue.TryGetValue(dialogueWidgetPtr, out var submenuWidgets))
+            {
+                skipSet ??= new HashSet<nint>();
+                foreach (nint wPtr in submenuWidgets)
+                {
+                    skipSet.Add(wPtr);
+                }
             }
         }
 
@@ -235,18 +437,394 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
                 continue;
             }
 
-            if (injectedSet != null && injectedSet.Contains(widget.Address))
+            if (skipSet != null && skipSet.Contains(widget.Address))
             {
                 continue;
             }
 
-            string text = widget.GetWidgetText()
-                ?? (widget.TryGetStringProperty("ReplyText", out var rt) ? rt : string.Empty)
-                ?? string.Empty;
+            string text = ExtractReplyWidgetText(widget);
             replies.Add(new VanillaDialogueReply(index++, text, widget.Address));
         }
 
         return replies;
+    }
+
+    public IReadOnlyList<string> GetVanillaReplyTexts(nint dialogueWidgetPtr)
+    {
+        var replies = GetCurrentVanillaReplies(dialogueWidgetPtr);
+        if (replies.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        var texts = new List<string>(replies.Count);
+        foreach (var reply in replies)
+        {
+            if (!string.IsNullOrWhiteSpace(reply.Text))
+            {
+                texts.Add(reply.Text.Trim());
+            }
+        }
+
+        return texts;
+    }
+
+    public bool InjectTopDialogueButton(nint dialogueWidgetPtr, string id, string label, Action<nint> onSelected)
+    {
+        if (!NativeHostBridge.IsInitialized
+            || dialogueWidgetPtr == 0
+            || string.IsNullOrWhiteSpace(id)
+            || string.IsNullOrWhiteSpace(label)
+            || onSelected == null)
+        {
+            return false;
+        }
+
+        var dialogue = new UObject(dialogueWidgetPtr);
+        if (!dialogue.IsValid)
+        {
+            return false;
+        }
+
+        string trimmedId = id.Trim();
+
+        nint existingWidgetPtr = 0;
+        int topCount = 0;
+        lock (_gate)
+        {
+            if (_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var existingList))
+            {
+                for (int i = 0; i < existingList.Count; i++)
+                {
+                    if (string.Equals(existingList[i].Id, trimmedId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        existingWidgetPtr = existingList[i].WidgetPtr;
+                        break;
+                    }
+                }
+
+                topCount = existingList.Count;
+            }
+        }
+
+        if (existingWidgetPtr != 0)
+        {
+            var existingWidget = new UObject(existingWidgetPtr);
+            if (existingWidget.IsValid)
+            {
+                ConfigureCustomReplyWidget(existingWidget, label, isInteractive: true);
+                TrySetWidgetVisibility(existingWidget, SlateVisibilityVisible);
+                lock (_gate)
+                {
+                    _customWidgetHandlers[existingWidgetPtr] =
+                        new CustomWidgetHandlerEntry(dialogueWidgetPtr, trimmedId, onSelected, IsInteractive: true);
+                }
+
+                return true;
+            }
+
+            // Clean up stale handle before recreating.
+            lock (_gate)
+            {
+                if (_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var list))
+                {
+                    list.RemoveAll(x => x.WidgetPtr == existingWidgetPtr);
+                    topCount = list.Count;
+                }
+
+                _customWidgetHandlers.Remove(existingWidgetPtr);
+            }
+        }
+
+        var replyClass = UClass.Find("UI_Reply_C");
+        if (replyClass == null || !replyClass.IsValid)
+        {
+            return false;
+        }
+
+        var widget = UObject.CreateWidget(dialogue, replyClass);
+        if (widget == null || !widget.IsValid)
+        {
+            return false;
+        }
+
+        float yOffset = -(topCount + 1) * ReplyPitchPx;
+        if (!TryAttachReplyWidget(dialogue, widget, yOffset))
+        {
+            return false;
+        }
+
+        ConfigureCustomReplyWidget(widget, label, isInteractive: true);
+        TrySetWidgetVisibility(widget, SlateVisibilityVisible);
+
+        lock (_gate)
+        {
+            if (!_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var list))
+            {
+                list = new List<(string, nint)>();
+                _topButtonsByDialogue[dialogueWidgetPtr] = list;
+            }
+
+            list.Add((trimmedId, widget.Address));
+            _customWidgetHandlers[widget.Address] =
+                new CustomWidgetHandlerEntry(dialogueWidgetPtr, trimmedId, onSelected, IsInteractive: true);
+        }
+
+        return true;
+    }
+
+    public bool ShowCustomDialogueOptions(nint dialogueWidgetPtr, IReadOnlyList<CustomDialogueMenuItem> items)
+    {
+        if (!NativeHostBridge.IsInitialized
+            || dialogueWidgetPtr == 0
+            || items == null
+            || items.Count == 0)
+        {
+            return false;
+        }
+
+        var dialogue = new UObject(dialogueWidgetPtr);
+        if (!dialogue.IsValid)
+        {
+            return false;
+        }
+
+        var replyClass = UClass.Find("UI_Reply_C");
+        if (replyClass == null || !replyClass.IsValid)
+        {
+            return false;
+        }
+
+        // Collapse vanilla PlayerResponseBox (or replies container fallback) without clearing its items.
+        var playerResponseBox = ResolvePlayerResponseBox(dialogue) ?? ResolveRepliesContainer(dialogue);
+        if (playerResponseBox != null && playerResponseBox.IsValid)
+        {
+            TrySetWidgetVisibility(playerResponseBox, SlateVisibilityCollapsed);
+        }
+
+        // Collapse any active top custom buttons while the submenu is open.
+        List<nint> topWidgetsToHide = new();
+        List<nint> previousSubmenuWidgets = new();
+        lock (_gate)
+        {
+            if (_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var topList))
+            {
+                foreach (var (_, wPtr) in topList)
+                {
+                    topWidgetsToHide.Add(wPtr);
+                }
+            }
+
+            if (_submenuWidgetsByDialogue.TryGetValue(dialogueWidgetPtr, out var prevList))
+            {
+                previousSubmenuWidgets.AddRange(prevList);
+                prevList.Clear();
+                foreach (nint prevPtr in previousSubmenuWidgets)
+                {
+                    _customWidgetHandlers.Remove(prevPtr);
+                }
+            }
+        }
+
+        foreach (nint wPtr in topWidgetsToHide)
+        {
+            var topWidget = new UObject(wPtr);
+            if (topWidget.IsValid)
+            {
+                TrySetWidgetVisibility(topWidget, SlateVisibilityCollapsed);
+            }
+        }
+
+        foreach (nint prevPtr in previousSubmenuWidgets)
+        {
+            RemoveWidgetFromParent(prevPtr);
+        }
+
+        var createdWidgets = new List<(nint WidgetPtr, CustomWidgetHandlerEntry Entry)>(items.Count);
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null)
+            {
+                continue;
+            }
+
+            var widget = UObject.CreateWidget(dialogue, replyClass);
+            if (widget == null || !widget.IsValid)
+            {
+                continue;
+            }
+
+            float yOffset = i * ReplyPitchPx;
+            if (!TryAttachReplyWidget(dialogue, widget, yOffset))
+            {
+                continue;
+            }
+
+            ConfigureCustomReplyWidget(widget, item.Label, item.IsInteractive);
+            TrySetWidgetVisibility(widget, SlateVisibilityVisible);
+
+            string safeId = string.IsNullOrWhiteSpace(item.Id) ? $"submenu_{i}" : item.Id.Trim();
+            createdWidgets.Add((
+                widget.Address,
+                new CustomWidgetHandlerEntry(dialogueWidgetPtr, safeId, item.OnSelected, item.IsInteractive)));
+        }
+
+        if (createdWidgets.Count == 0)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (!_submenuWidgetsByDialogue.TryGetValue(dialogueWidgetPtr, out var list))
+            {
+                list = new List<nint>(createdWidgets.Count);
+                _submenuWidgetsByDialogue[dialogueWidgetPtr] = list;
+            }
+
+            foreach (var (widgetPtr, entry) in createdWidgets)
+            {
+                list.Add(widgetPtr);
+                _customWidgetHandlers[widgetPtr] = entry;
+            }
+        }
+
+        return true;
+    }
+
+    public bool RestoreVanillaDialogueOptions(nint dialogueWidgetPtr)
+    {
+        if (!NativeHostBridge.IsInitialized || dialogueWidgetPtr == 0)
+        {
+            return false;
+        }
+
+        var dialogue = new UObject(dialogueWidgetPtr);
+        if (!dialogue.IsValid)
+        {
+            return false;
+        }
+
+        List<nint> submenuToRemove = new();
+        List<nint> topToRestore = new();
+        lock (_gate)
+        {
+            if (_submenuWidgetsByDialogue.TryGetValue(dialogueWidgetPtr, out var subList))
+            {
+                submenuToRemove.AddRange(subList);
+                subList.Clear();
+                _submenuWidgetsByDialogue.Remove(dialogueWidgetPtr);
+                foreach (nint ptr in submenuToRemove)
+                {
+                    _customWidgetHandlers.Remove(ptr);
+                }
+            }
+
+            if (_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var topList))
+            {
+                foreach (var (_, ptr) in topList)
+                {
+                    topToRestore.Add(ptr);
+                }
+            }
+        }
+
+        foreach (nint ptr in submenuToRemove)
+        {
+            RemoveWidgetFromParent(ptr);
+        }
+
+        var playerResponseBox = ResolvePlayerResponseBox(dialogue) ?? ResolveRepliesContainer(dialogue);
+        if (playerResponseBox != null && playerResponseBox.IsValid)
+        {
+            TrySetWidgetVisibility(playerResponseBox, SlateVisibilityVisible);
+        }
+
+        foreach (nint ptr in topToRestore)
+        {
+            var topWidget = new UObject(ptr);
+            if (topWidget.IsValid)
+            {
+                TrySetWidgetVisibility(topWidget, SlateVisibilityVisible);
+            }
+        }
+
+        return true;
+    }
+
+    public bool SuppressVanillaConfirm(nint dialogueWidgetPtr, bool suppress)
+    {
+        if (!NativeHostBridge.IsInitialized || dialogueWidgetPtr == 0)
+        {
+            return false;
+        }
+
+        var dialogue = new UObject(dialogueWidgetPtr);
+        if (!dialogue.IsValid)
+        {
+            return false;
+        }
+
+        byte flag = (byte)(suppress ? 1 : 0);
+        if (dialogue.TrySetProperty("IsConfirmBlocked", flag))
+        {
+            return true;
+        }
+
+        var dialogueClass = dialogue.GetClass();
+        if (dialogueClass != null
+            && dialogueClass.IsValid
+            && !dialogueClass.TryGetPropertyOffset("IsConfirmBlocked", out _, out _)
+            && IsPlausibleUserPointer(dialogue.Address))
+        {
+            unsafe
+            {
+                *(byte*)(dialogue.Address + IsConfirmBlockedFallbackOffset) = flag;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    public bool IsMerchantDialogue(nint dialogueWidgetPtr)
+    {
+        if (!NativeHostBridge.IsInitialized || dialogueWidgetPtr == 0)
+        {
+            return false;
+        }
+
+        if (ContainsMerchantKeyword(GetVanillaReplyTexts(dialogueWidgetPtr)))
+        {
+            return true;
+        }
+
+        var npc = FindDialogueNpcActor(dialogueWidgetPtr);
+        if (npc == null || !npc.IsValid)
+        {
+            return false;
+        }
+
+        foreach (string compProp in MerchantComponentProps)
+        {
+            var comp = npc.GetObjectProperty(compProp);
+            if (comp != null && comp.IsValid)
+            {
+                return true;
+            }
+        }
+
+        foreach (string flagProp in MerchantFlagProps)
+        {
+            if (npc.TryGetProperty<byte>(flagProp, out byte flagVal) && flagVal != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public bool TriggerVanillaReply(nint dialogueWidgetPtr, int replyIndex)
@@ -313,6 +891,12 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
     }
 
+    private static UObject? ResolvePlayerResponseBox(UObject dialogue)
+    {
+        return dialogue.GetObjectProperty("PlayerResponseBox")
+            ?? dialogue.GetObjectProperty("SizeBox_6");
+    }
+
     private static UObject? ResolveRepliesContainer(UObject dialogue)
     {
         return dialogue.GetObjectProperty("PlayerResponseVerticalBox")
@@ -320,6 +904,386 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             ?? dialogue.GetObjectProperty("RepliesBox")
             ?? dialogue.GetObjectProperty("RepliesContainer")
             ?? dialogue.GetObjectProperty("PlayerRepliesBox");
+    }
+
+    private static string ExtractReplyWidgetText(UObject widget)
+    {
+        var textBlock = widget.GetObjectProperty("TextBlock");
+        string? tbText = textBlock != null && textBlock.IsValid ? textBlock.GetWidgetText() : null;
+        if (!string.IsNullOrWhiteSpace(tbText))
+        {
+            return tbText;
+        }
+
+        string? directText = widget.GetWidgetText();
+        if (!string.IsNullOrWhiteSpace(directText))
+        {
+            return directText;
+        }
+
+        if (widget.TryGetStringProperty("ReplyText", out var replyText) && !string.IsNullOrWhiteSpace(replyText))
+        {
+            return replyText;
+        }
+
+        return string.Empty;
+    }
+
+    private static bool TryAttachReplyWidget(UObject dialogue, UObject widget, float yOffsetPx)
+    {
+        var canvasPanel = dialogue.GetObjectProperty("CanvasPanel_0");
+        if (canvasPanel != null && canvasPanel.IsValid)
+        {
+            UObject? slot = null;
+            using (var addCall = UFunctionCall.Create(canvasPanel, "AddChildToCanvas"))
+            {
+                if (addCall.IsValid)
+                {
+                    addCall.SetObject("Content", widget);
+                    if (addCall.TryInvoke())
+                    {
+                        slot = addCall.GetObjectResult();
+                    }
+                }
+            }
+
+            if (slot == null || !slot.IsValid)
+            {
+                slot = canvasPanel.AddChild(widget) ?? widget.GetObjectProperty("Slot");
+            }
+
+            if (slot != null && slot.IsValid)
+            {
+                var playerResponseBox = ResolvePlayerResponseBox(dialogue);
+                var refSlot = playerResponseBox?.GetObjectProperty("Slot");
+                ConfigureCanvasSlotLayout(slot, refSlot, yOffsetPx);
+            }
+
+            return true;
+        }
+
+        var repliesBox = ResolveRepliesContainer(dialogue);
+        if (repliesBox != null && repliesBox.IsValid)
+        {
+            repliesBox.AddChild(widget);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void ConfigureCanvasSlotLayout(UObject targetSlot, UObject? refSlot, float yOffsetPx)
+    {
+        UeVector2D basePos = default;
+        UeVector2D baseSize = default;
+        bool hasAnchors = false;
+        UeAnchors anchors = default;
+        bool hasAlignment = false;
+        UeVector2D alignment = default;
+        bool hasLayoutData = false;
+        UeAnchorData refLayoutData = default;
+
+        if (refSlot != null && refSlot.IsValid)
+        {
+            hasLayoutData = refSlot.TryGetProperty("LayoutData", out refLayoutData);
+
+            using (var call = UFunctionCall.Create(refSlot, "GetAnchors"))
+            {
+                if (call.IsValid && call.TryInvoke() && call.TryGetResult(out anchors))
+                {
+                    hasAnchors = true;
+                }
+            }
+
+            if (!hasAnchors && hasLayoutData)
+            {
+                anchors = refLayoutData.Anchors;
+                hasAnchors = true;
+            }
+
+            using (var call = UFunctionCall.Create(refSlot, "GetAlignment"))
+            {
+                if (call.IsValid && call.TryInvoke() && call.TryGetResult(out alignment))
+                {
+                    hasAlignment = true;
+                }
+            }
+
+            if (!hasAlignment && hasLayoutData)
+            {
+                alignment = refLayoutData.Alignment;
+                hasAlignment = true;
+            }
+
+            bool hasPos = false;
+            using (var call = UFunctionCall.Create(refSlot, "GetPosition"))
+            {
+                if (call.IsValid && call.TryInvoke() && call.TryGetResult(out basePos))
+                {
+                    hasPos = true;
+                }
+            }
+
+            if (!hasPos && hasLayoutData)
+            {
+                basePos = new UeVector2D(refLayoutData.Offsets.Left, refLayoutData.Offsets.Top);
+            }
+
+            bool hasSize = false;
+            using (var call = UFunctionCall.Create(refSlot, "GetSize"))
+            {
+                if (call.IsValid && call.TryInvoke() && call.TryGetResult(out baseSize))
+                {
+                    hasSize = true;
+                }
+            }
+
+            if (!hasSize && hasLayoutData)
+            {
+                baseSize = new UeVector2D(refLayoutData.Offsets.Right, refLayoutData.Offsets.Bottom);
+            }
+        }
+
+        if (hasAnchors)
+        {
+            using var call = UFunctionCall.Create(targetSlot, "SetAnchors");
+            if (call.IsValid)
+            {
+                call.Set("InAnchors", anchors).Set("Anchors", anchors).TryInvoke();
+            }
+        }
+
+        if (hasAlignment)
+        {
+            using var call = UFunctionCall.Create(targetSlot, "SetAlignment");
+            if (call.IsValid)
+            {
+                call.Set("InAlignment", alignment).Set("Alignment", alignment).TryInvoke();
+            }
+        }
+
+        var targetPos = new UeVector2D(basePos.X, basePos.Y + yOffsetPx);
+        bool setPosViaFunc = false;
+        using (var call = UFunctionCall.Create(targetSlot, "SetPosition"))
+        {
+            if (call.IsValid)
+            {
+                setPosViaFunc = call.Set("InPosition", targetPos).Set("Position", targetPos).TryInvoke();
+            }
+        }
+
+        bool setSizeViaFunc = false;
+        UeVector2D targetSize = baseSize;
+        if (baseSize.X > 1f)
+        {
+            float rowHeight = baseSize.Y is > 1f and <= 64f ? baseSize.Y : ReplyRowHeightPx;
+            targetSize = new UeVector2D(baseSize.X, rowHeight);
+            using var call = UFunctionCall.Create(targetSlot, "SetSize");
+            if (call.IsValid)
+            {
+                setSizeViaFunc = call.Set("InSize", targetSize).Set("Size", targetSize).TryInvoke();
+            }
+        }
+
+        if ((!setPosViaFunc || (baseSize.X > 1f && !setSizeViaFunc)) && hasLayoutData)
+        {
+            var layoutCopy = refLayoutData;
+            layoutCopy.Offsets.Left = targetPos.X;
+            layoutCopy.Offsets.Top = targetPos.Y;
+            if (targetSize.X > 1f)
+            {
+                layoutCopy.Offsets.Right = targetSize.X;
+                layoutCopy.Offsets.Bottom = targetSize.Y;
+            }
+
+            targetSlot.TrySetProperty("LayoutData", layoutCopy);
+        }
+    }
+
+    private static void ConfigureCustomReplyWidget(UObject widget, string label, bool isInteractive)
+    {
+        string safeLabel = label ?? string.Empty;
+        var textBlock = widget.GetObjectProperty("TextBlock");
+        bool textSet = textBlock != null && textBlock.IsValid && textBlock.SetWidgetText(safeLabel) == LhStatus.Ok;
+        if (!textSet)
+        {
+            if (!widget.InvokeWithFText("SetText", safeLabel))
+            {
+                widget.SetWidgetText(safeLabel);
+            }
+        }
+
+        foreach (string auxProp in ReplyAuxiliaryTextFields)
+        {
+            var aux = widget.GetObjectProperty(auxProp);
+            if (aux != null && aux.IsValid)
+            {
+                aux.SetWidgetText(string.Empty);
+            }
+        }
+
+        foreach (string decoProp in ReplyDecorativeSubWidgets)
+        {
+            var deco = widget.GetObjectProperty(decoProp);
+            if (deco != null && deco.IsValid)
+            {
+                TrySetWidgetVisibility(deco, SlateVisibilityHitTestInvisible);
+            }
+        }
+
+        byte buttonVisibility = isInteractive ? SlateVisibilityVisible : SlateVisibilityHitTestInvisible;
+        foreach (string btnProp in ReplyButtonSubWidgets)
+        {
+            var btn = widget.GetObjectProperty(btnProp);
+            if (btn != null && btn.IsValid)
+            {
+                TrySetWidgetVisibility(btn, buttonVisibility);
+            }
+        }
+    }
+
+    internal static bool TrySetWidgetVisibility(UObject widget, byte visibility)
+    {
+        if (!widget.IsValid)
+        {
+            return false;
+        }
+
+        using (var call = UFunctionCall.Create(widget, "SetVisibility"))
+        {
+            if (call.IsValid)
+            {
+                call.Set("InVisibility", visibility).Set("Visibility", visibility);
+                if (call.TryInvoke())
+                {
+                    return true;
+                }
+            }
+        }
+
+        return widget.TrySetProperty("Visibility", visibility);
+    }
+
+    private static void RemoveWidgetFromParent(nint widgetPtr)
+    {
+        if (widgetPtr == 0)
+        {
+            return;
+        }
+
+        var widget = new UObject(widgetPtr);
+        if (widget.IsValid)
+        {
+            widget.InvokeNoParams("RemoveFromParent");
+        }
+    }
+
+    private static UObject? FindDialogueNpcActor(nint dialogueWidgetPtr)
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        var pc = GameObjectResolver.FindPlayerController();
+        if (pc != null && pc.IsValid)
+        {
+            var playerRef = pc.GetObjectProperty("PlayerCharacterReference")
+                ?? pc.GetObjectProperty("AcknowledgedPawn")
+                ?? pc.GetObjectProperty("Pawn");
+            nint playerAddr = playerRef != null && playerRef.IsValid ? playerRef.Address : 0;
+
+            if (playerRef != null && playerRef.IsValid && !GameObjectResolver.IsInitPawn(playerRef))
+            {
+                var playerRel = GameObjectResolver.GetRelationsComponent(playerRef);
+                var fromPlayerRel = TryResolveDialogueNpcFromSource(playerRel, playerAddr);
+                if (fromPlayerRel != null)
+                {
+                    return fromPlayerRel;
+                }
+            }
+
+            var pcRel = GameObjectResolver.GetRelationsComponent(pc);
+            var fromPcRel = TryResolveDialogueNpcFromSource(pcRel, playerAddr);
+            if (fromPcRel != null)
+            {
+                return fromPcRel;
+            }
+
+            var fromPcDirect = TryResolveDialogueNpcFromSource(pc, playerAddr);
+            if (fromPcDirect != null)
+            {
+                return fromPcDirect;
+            }
+        }
+
+        if (dialogueWidgetPtr == 0)
+        {
+            return null;
+        }
+
+        var dialogue = new UObject(dialogueWidgetPtr);
+        if (!dialogue.IsValid)
+        {
+            return null;
+        }
+
+        var npcActor = dialogue.GetObjectProperty("NPCReference")
+            ?? dialogue.GetObjectProperty("TalkTarget")
+            ?? dialogue.GetObjectProperty("NPCRef")
+            ?? dialogue.GetObjectProperty("TargetNPC")
+            ?? dialogue.GetObjectProperty("OtherCharacter");
+        return npcActor != null && npcActor.IsValid ? npcActor : null;
+    }
+
+    private static UObject? TryResolveDialogueNpcFromSource(UObject? source, nint playerAddr)
+    {
+        if (source == null || !source.IsValid)
+        {
+            return null;
+        }
+
+        string[] singleProps = { "InDialogueCharacter", "BaseCharacterReference" };
+        foreach (string prop in singleProps)
+        {
+            var candidate = source.GetObjectProperty(prop);
+            if (IsValidDialogueNpcCandidate(candidate, playerAddr))
+            {
+                return candidate;
+            }
+        }
+
+        foreach (var entry in source.GetObjectArray("PlayersInDialogue"))
+        {
+            if (IsValidDialogueNpcCandidate(entry, playerAddr))
+            {
+                return entry;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsValidDialogueNpcCandidate(UObject? candidate, nint playerAddr)
+    {
+        if (candidate == null || !candidate.IsValid)
+        {
+            return false;
+        }
+
+        if ((playerAddr != 0 && candidate.Address == playerAddr) || GameObjectResolver.IsInitPawn(candidate))
+        {
+            return false;
+        }
+
+        string? className = candidate.GetClass()?.GetName();
+        return !string.Equals(className, GameObjectResolver.PlayerCharacterClassName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPlausibleUserPointer(nint ptr)
+    {
+        ulong addr = unchecked((ulong)ptr);
+        return addr > 0x10000UL && addr < 0x00007FFFFFFFFFFFUL;
     }
 
     private void TryRegisterDialogueHooks(UFunctionHookRegistry hooks)
@@ -354,6 +1318,42 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         {
             _logger.Debug($"Dialogue reply click hook not attached: {ex.Message}");
         }
+
+        try
+        {
+            string replyHoverFuncName = UClass.Find("UI_Reply_C")
+                ?.FindFunction(ReplyButtonHoveredMethodName)
+                ?.GetFullName()
+                ?? ReplyButtonHoveredFunctionName;
+
+            _hooks.Add(hooks.Register(
+                "Longhouse.Game.DialogueUiService",
+                replyHoverFuncName,
+                UFunctionHookPhase.Prefix,
+                OnReplyButtonHovered));
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"Dialogue reply hover hook not attached: {ex.Message}");
+        }
+
+        try
+        {
+            string destructFuncName = UClass.Find("UI_Dialogue_C")
+                ?.FindFunction("Destruct")
+                ?.GetFullName()
+                ?? DialogueDestructFunctionName;
+
+            _hooks.Add(hooks.Register(
+                "Longhouse.Game.DialogueUiService",
+                destructFuncName,
+                UFunctionHookPhase.Prefix,
+                OnDialogueDestruct));
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"Dialogue Destruct hook not attached: {ex.Message}");
+        }
     }
 
     private void OnReplyButtonClicked(UFunctionHookContext ctx)
@@ -363,13 +1363,42 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             return;
         }
 
-        (nint DialogueWidgetPtr, CustomDialogueOption Option) match;
+        CustomWidgetHandlerEntry? customEntry = null;
+        (nint DialogueWidgetPtr, CustomDialogueOption Option) legacyMatch = default;
+        bool hasLegacy = false;
+
         lock (_gate)
         {
-            if (!_injectedByWidget.TryGetValue(ctx.UObject, out match))
+            if (!_customWidgetHandlers.TryGetValue(ctx.UObject, out customEntry))
+            {
+                hasLegacy = _injectedByWidget.TryGetValue(ctx.UObject, out legacyMatch);
+            }
+        }
+
+        if (customEntry != null)
+        {
+            // Intercept custom button/submenu clicks before vanilla reply selection runs.
+            ctx.SkipOriginal = true;
+            if (!customEntry.IsInteractive)
             {
                 return;
             }
+
+            try
+            {
+                customEntry.OnSelected?.Invoke(customEntry.DialoguePtr);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Custom dialogue menu item '{customEntry.Id}' callback failed: {ex.Message}");
+            }
+
+            return;
+        }
+
+        if (!hasLegacy || legacyMatch.Option == null)
+        {
+            return;
         }
 
         // Intercept custom top-option clicks before vanilla reply selection runs
@@ -378,11 +1407,91 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 
         try
         {
-            match.Option.OnSelected(match.DialogueWidgetPtr);
+            legacyMatch.Option.OnSelected(legacyMatch.DialogueWidgetPtr);
         }
         catch (Exception ex)
         {
-            _logger.Warn($"Custom dialogue option '{match.Option.Id}' callback failed: {ex.Message}");
+            _logger.Warn($"Custom dialogue option '{legacyMatch.Option.Id}' callback failed: {ex.Message}");
+        }
+    }
+
+    private void OnReplyButtonHovered(UFunctionHookContext ctx)
+    {
+        try
+        {
+            if (ctx.UObject == 0)
+            {
+                return;
+            }
+
+            bool isCustomWidget;
+            lock (_gate)
+            {
+                isCustomWidget = _customWidgetHandlers.ContainsKey(ctx.UObject)
+                    || _injectedByWidget.ContainsKey(ctx.UObject);
+            }
+
+            if (isCustomWidget)
+            {
+                ctx.SkipOriginal = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"Dialogue reply hover hook error: {ex.Message}");
+        }
+    }
+
+    private void OnDialogueDestruct(UFunctionHookContext ctx)
+    {
+        try
+        {
+            if (ctx.UObject == 0)
+            {
+                return;
+            }
+
+            var widgetsToRemove = new List<nint>();
+            lock (_gate)
+            {
+                if (_injectedWidgets.Remove(ctx.UObject, out var legacyList))
+                {
+                    foreach (var (_, widgetPtr) in legacyList)
+                    {
+                        _injectedByWidget.Remove(widgetPtr);
+                        widgetsToRemove.Add(widgetPtr);
+                    }
+                }
+
+                if (_topButtonsByDialogue.Remove(ctx.UObject, out var topList))
+                {
+                    foreach (var (_, widgetPtr) in topList)
+                    {
+                        _customWidgetHandlers.Remove(widgetPtr);
+                        widgetsToRemove.Add(widgetPtr);
+                    }
+                }
+
+                if (_submenuWidgetsByDialogue.Remove(ctx.UObject, out var submenuList))
+                {
+                    foreach (nint widgetPtr in submenuList)
+                    {
+                        _customWidgetHandlers.Remove(widgetPtr);
+                        widgetsToRemove.Add(widgetPtr);
+                    }
+                }
+            }
+
+            foreach (nint widgetPtr in widgetsToRemove)
+            {
+                RemoveWidgetFromParent(widgetPtr);
+            }
+
+            SuppressVanillaConfirm(ctx.UObject, false);
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"Dialogue Destruct cleanup error: {ex.Message}");
         }
     }
 
@@ -474,6 +1583,15 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
 
         _hooks.Clear();
+
+        lock (_gate)
+        {
+            _injectedWidgets.Clear();
+            _injectedByWidget.Clear();
+            _topButtonsByDialogue.Clear();
+            _submenuWidgetsByDialogue.Clear();
+            _customWidgetHandlers.Clear();
+        }
     }
 }
 
@@ -482,6 +1600,20 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 /// </summary>
 public sealed class WorldSpeechBubbleService : IWorldSpeechBubbleService
 {
+    private static readonly string[] DirectChatterWidgetProps =
+    {
+        "ChatterWidget",
+        "UI_ChatterText",
+        "SpeechBubbleWidget"
+    };
+
+    private static readonly string[] ChatterWidgetComponentProps =
+    {
+        "UI_ChatterWidget",
+        "ChatterWidgetComponent",
+        "ChatterComponent"
+    };
+
     public bool ShowBubbleAboveNpc(nint npcActorPtr, string text, float durationSeconds = 4.0f)
     {
         if (!NativeHostBridge.IsInitialized || npcActorPtr == 0 || string.IsNullOrWhiteSpace(text))
@@ -495,21 +1627,62 @@ public sealed class WorldSpeechBubbleService : IWorldSpeechBubbleService
             return false;
         }
 
-        var chatter = npc.GetObjectProperty("ChatterWidget")
-            ?? npc.GetObjectProperty("UI_ChatterText")
-            ?? npc.GetObjectProperty("SpeechBubbleWidget");
-        if (chatter != null && chatter.IsValid)
+        var chatter = ResolveChatterWidget(npc);
+        if (chatter == null || !chatter.IsValid)
         {
-            chatter.TrySetProperty("DisplayDuration", Math.Max(0.5f, durationSeconds));
-            if (chatter.InvokeWithFText("SetChatterText", text) ||
-                chatter.InvokeWithFText("SetText", text) ||
-                chatter.SetWidgetText(text) == LhStatus.Ok)
+            return false;
+        }
+
+        float safeDuration = Math.Max(0.5f, durationSeconds);
+
+        var txtChatter = chatter.GetObjectProperty("txt_Chatter");
+        if (txtChatter != null && txtChatter.IsValid && txtChatter.SetWidgetText(text) == LhStatus.Ok)
+        {
+            chatter.TrySetProperty("DisplayDuration", safeDuration);
+            DialogueUiService.TrySetWidgetVisibility(chatter, 0);
+            return true;
+        }
+
+        if (chatter.SetWidgetText(text) == LhStatus.Ok)
+        {
+            chatter.TrySetProperty("DisplayDuration", safeDuration);
+            DialogueUiService.TrySetWidgetVisibility(chatter, 0);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static UObject? ResolveChatterWidget(UObject npc)
+    {
+        foreach (string propName in DirectChatterWidgetProps)
+        {
+            var direct = npc.GetObjectProperty(propName);
+            if (direct != null && direct.IsValid)
             {
-                return true;
+                return direct;
             }
         }
 
-        return npc.InvokeWithFText("ShowChatterText", text)
-            || npc.InvokeWithFText("PlayChatter", text);
+        foreach (string compPropName in ChatterWidgetComponentProps)
+        {
+            var comp = npc.GetObjectProperty(compPropName);
+            if (comp == null || !comp.IsValid)
+            {
+                continue;
+            }
+
+            using var call = UFunctionCall.Create(comp, "GetUserWidgetObject");
+            if (call.IsValid && call.TryInvoke())
+            {
+                var userWidget = call.GetObjectResult();
+                if (userWidget != null && userWidget.IsValid)
+                {
+                    return userWidget;
+                }
+            }
+        }
+
+        return null;
     }
 }

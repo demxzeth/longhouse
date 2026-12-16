@@ -669,4 +669,194 @@ public sealed class GameServicesTests
             }
         }
     }
+
+    [Fact]
+    public void DialogueUiAndSpeechBubble_OperateSafely_WhenNativeRuntimeOffline()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        using var dialogueUi = new DialogueUiService();
+        var bubbleService = new WorldSpeechBubbleService();
+        nint fakeDialogueWidget = 0x1000;
+        nint fakeNpcActor = 0x2000;
+
+        Assert.False(dialogueUi.InjectTopDialogueButton(fakeDialogueWidget, "mod.talk", "Talk", _ => { }));
+        Assert.False(dialogueUi.ShowCustomDialogueOptions(
+            fakeDialogueWidget,
+            new[]
+            {
+                new CustomDialogueMenuItem("mod.header", "Select an option", _ => { }, IsInteractive: false),
+                new CustomDialogueMenuItem("mod.action", "Greet", _ => { })
+            }));
+        Assert.False(dialogueUi.RestoreVanillaDialogueOptions(fakeDialogueWidget));
+        Assert.Empty(dialogueUi.GetVanillaReplyTexts(fakeDialogueWidget));
+        Assert.False(dialogueUi.SuppressVanillaConfirm(fakeDialogueWidget, true));
+        Assert.False(dialogueUi.SuppressVanillaConfirm(fakeDialogueWidget, false));
+        Assert.False(dialogueUi.IsMerchantDialogue(fakeDialogueWidget));
+        Assert.False(bubbleService.ShowBubbleAboveNpc(fakeNpcActor, "Hello there!", 3.0f));
+    }
+
+    [Fact]
+    public void DialogueUiService_ContainsMerchantKeyword_DetectsRuAndEnKeywords()
+    {
+        Assert.True(DialogueUiService.ContainsMerchantKeyword(new[] { "Показать товары" }));
+        Assert.True(DialogueUiService.ContainsMerchantKeyword(new[] { "Торговать" }));
+        Assert.True(DialogueUiService.ContainsMerchantKeyword(new[] { "Show me your wares" }));
+        Assert.True(DialogueUiService.ContainsMerchantKeyword(new[] { "Let's trade" }));
+        Assert.True(DialogueUiService.ContainsMerchantKeyword(new[] { "Open shop" }));
+
+        Assert.False(DialogueUiService.ContainsMerchantKeyword(new[] { "How are you?" }));
+        Assert.False(DialogueUiService.ContainsMerchantKeyword(new[] { "Как дела?" }));
+        Assert.False(DialogueUiService.ContainsMerchantKeyword(new[] { "" }));
+        Assert.False(DialogueUiService.ContainsMerchantKeyword(Array.Empty<string>()));
+    }
+
+    [Fact]
+    public void ItemCatalogAndInventoryCaching_OperateSafely_WhenNativeRuntimeOffline()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        var catalog = new ItemCatalogService();
+
+        var appleByRow = catalog.FindByRowName("Apple");
+        Assert.NotNull(appleByRow);
+        Assert.Equal("Apple", appleByRow!.RowName);
+
+        var appleByRuAlias = catalog.FindByNameOrAlias("яблоко");
+        Assert.NotNull(appleByRuAlias);
+        Assert.Equal("Apple", appleByRuAlias!.RowName);
+
+        var meatByDisplay = catalog.FindByNameOrAlias("Roasted Meat");
+        Assert.NotNull(meatByDisplay);
+        Assert.Equal("RoastedMeat", meatByDisplay!.RowName);
+
+        catalog.InvalidateLiveCache();
+        Assert.Equal("Apple", catalog.FindByNameOrAlias("яблоко")?.RowName);
+
+        var eventBus = new EventBus();
+        var playerService = new PlayerService();
+        IInventoryService inventory = new InventoryService(playerService, catalog);
+        var carryAndCoins = inventory.GetPlayerCarryWeightAndCoins();
+        Assert.Equal(new PlayerWeightAndCoins(0f, 0f, 0f, 0), carryAndCoins);
+
+        ((InventoryService)inventory).InvalidateCache();
+        Assert.Equal(new PlayerWeightAndCoins(0f, 0f, 0f, 0), inventory.GetPlayerCarryWeightAndCoins());
+
+        var npcInventory = new NpcInventoryService(catalog, eventBus);
+        npcInventory.InvalidateNpcCache();
+        npcInventory.InvalidateNpcCache(0x1234);
+
+        eventBus.Publish(new SaveLoadedEvent("slot_1"));
+        eventBus.Publish(new NewCampaignStartedEvent("Valley"));
+
+        npcInventory.Dispose();
+        npcInventory.Dispose(); // idempotent
+
+        // Publishing after Dispose should not throw or hit disposed state
+        eventBus.Publish(new SaveLoadedEvent("slot_2"));
+        eventBus.Publish(new NewCampaignStartedEvent("Oxbow"));
+    }
+
+    [Fact]
+    public void WorldEnvironmentService_IsolatesValleyAndOxbowSettlements()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        IWorldEnvironmentService worldEnv = new WorldEnvironmentService();
+        Assert.Equal("Valley", worldEnv.GetCurrentMapRegion());
+
+        var piastoviaCoords = new GameVector3(0f, 0f, 0f);
+        Assert.Equal(
+            "Piastovia",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(piastoviaCoords, "Oxbow", 350f));
+        Assert.NotEqual(
+            "Piastovia",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(piastoviaCoords, "Valley", 350f));
+
+        var gostoviaCoords = new GameVector3(20000f, 15000f, 0f);
+        Assert.Equal(
+            "Gostovia",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(gostoviaCoords, "Valley", 350f));
+        Assert.NotEqual(
+            "Gostovia",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(gostoviaCoords, "Oxbow", 350f));
+    }
+
+    [Theory]
+    [InlineData("Merchant", true)]
+    [InlineData("Trader", true)]
+    [InlineData("Blacksmith", true)]
+    [InlineData("Innkeeper", true)]
+    [InlineData("Herbalist", true)]
+    [InlineData("Торговец", true)]
+    [InlineData("Кузнец", true)]
+    [InlineData("Травник", true)]
+    [InlineData("Villager", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void NpcService_IsMerchantProfessionName_DetectsMerchantRoles(string? role, bool expected)
+    {
+        Assert.Equal(expected, NpcService.IsMerchantProfessionName(role));
+    }
+
+    [Fact]
+    public void NpcSnapshot_IsMerchant_DefaultsFalseAndStoresExplicitTrue()
+    {
+        var skills = new Dictionary<PlayerSkillType, float>();
+        var location = new GameVector3(100f, 200f, 0f);
+
+        var snapshot13 = new NpcSnapshot(
+            ActorPtr: 0x1001,
+            PersistentNpcId: "npc_1",
+            DisplayName: "Alwin",
+            Gender: NpcGender.Male,
+            BirthYear: 1000,
+            Age: 25,
+            Affection: 50,
+            Mood: 70,
+            Role: "Villager",
+            VillageName: "Gostovia",
+            IsPlayerVillager: false,
+            Location: location,
+            Skills: skills);
+        Assert.False(snapshot13.IsMerchant);
+
+        var snapshot15 = new NpcSnapshot(
+            ActorPtr: 0x1002,
+            PersistentNpcId: "npc_2",
+            DisplayName: "Dobroniega",
+            Gender: NpcGender.Female,
+            BirthYear: 995,
+            Age: 30,
+            Affection: 60,
+            Mood: 80,
+            Role: "Villager",
+            VillageName: "Gostovia",
+            IsPlayerVillager: false,
+            Location: location,
+            Skills: skills,
+            PartnerName: "Uniegost",
+            ChildrenNames: new[] { "ChildA" });
+        Assert.False(snapshot15.IsMerchant);
+
+        var snapshotMerchant = new NpcSnapshot(
+            ActorPtr: 0x1003,
+            PersistentNpcId: "npc_3",
+            DisplayName: "Adelina",
+            Gender: NpcGender.Female,
+            BirthYear: 998,
+            Age: 27,
+            Affection: 55,
+            Mood: 75,
+            Role: "Merchant",
+            VillageName: "Gostovia",
+            IsPlayerVillager: false,
+            Location: location,
+            Skills: skills,
+            IsMerchant: true);
+        Assert.True(snapshotMerchant.IsMerchant);
+    }
 }

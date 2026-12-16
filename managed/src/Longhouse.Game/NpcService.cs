@@ -37,7 +37,8 @@ public sealed record NpcSnapshot(
     GameVector3 Location,
     IReadOnlyDictionary<PlayerSkillType, float> Skills,
     string? PartnerName = null,
-    IReadOnlyList<string>? ChildrenNames = null);
+    IReadOnlyList<string>? ChildrenNames = null,
+    bool IsMerchant = false);
 
 /// <summary>
 /// Event payload emitted when the player gives a gift item to an NPC.
@@ -110,9 +111,37 @@ public sealed class NpcService : INpcService, IDisposable
             [PlayerSkillType.Production] = "ProductionSkill"
         };
 
+    private static readonly string[] MerchantProfessionKeywords =
+    {
+        "Merchant",
+        "Trader",
+        "Vendor",
+        "Innkeeper",
+        "Blacksmith",
+        "Herbalist",
+        "Seamstress",
+        "Shopkeeper",
+        "Торговец",
+        "Кузнец",
+        "Травник",
+        "Трактирщик",
+        "Портной",
+        "Швея",
+        "Лавочник"
+    };
+
+    private static readonly string[] MerchantComponentPropertyNames =
+    {
+        "ShopComponent",
+        "TradeComponent",
+        "MerchantInventory",
+        "VendorInventory"
+    };
+
     private readonly IPlayerService _playerService;
     private readonly IWorldEnvironmentService _worldEnv;
     private readonly IEventBus? _eventBus;
+    private readonly IDialogueUiService? _dialogueUi;
     private readonly ILogger _logger;
     private readonly List<IDisposable> _hooks = new();
     private bool _disposed;
@@ -124,11 +153,13 @@ public sealed class NpcService : INpcService, IDisposable
         IWorldEnvironmentService worldEnv,
         IEventBus? eventBus = null,
         UFunctionHookRegistry? hooks = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        IDialogueUiService? dialogueUi = null)
     {
         _playerService = playerService ?? throw new ArgumentNullException(nameof(playerService));
         _worldEnv = worldEnv ?? throw new ArgumentNullException(nameof(worldEnv));
         _eventBus = eventBus;
+        _dialogueUi = dialogueUi;
         _logger = logger ?? new LonghouseLogger("Longhouse.Game.Npc");
 
         if (hooks != null && NativeHostBridge.IsInitialized)
@@ -157,7 +188,52 @@ public sealed class NpcService : INpcService, IDisposable
     public static bool IsRawUninitializedNpcName(string? name)
         => GameObjectResolver.IsRawUninitializedNpcName(name);
 
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="roleOrProfession"/> matches a known English or Russian
+    /// merchant, vendor, or shopkeeper profession.
+    /// </summary>
+    public static bool IsMerchantProfessionName(string? roleOrProfession)
+    {
+        if (string.IsNullOrWhiteSpace(roleOrProfession))
+        {
+            return false;
+        }
+
+        string trimmed = roleOrProfession.Trim();
+        for (int i = 0; i < MerchantProfessionKeywords.Length; i++)
+        {
+            if (trimmed.Contains(MerchantProfessionKeywords[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public NpcSnapshot? GetFromDialogue(nint dialogueWidgetPtr)
+    {
+        var snap = ResolveDialogueNpcCore(dialogueWidgetPtr);
+        if (snap == null)
+        {
+            return null;
+        }
+
+        if (!snap.IsMerchant && _dialogueUi != null && _dialogueUi.IsMerchantDialogue(dialogueWidgetPtr))
+        {
+            snap = snap with
+            {
+                IsMerchant = true,
+                Role = string.IsNullOrWhiteSpace(snap.Role) || string.Equals(snap.Role, "Villager", StringComparison.OrdinalIgnoreCase)
+                    ? "Merchant / Trader"
+                    : snap.Role
+            };
+        }
+
+        return snap;
+    }
+
+    private NpcSnapshot? ResolveDialogueNpcCore(nint dialogueWidgetPtr)
     {
         if (!NativeHostBridge.IsInitialized)
         {
@@ -314,7 +390,8 @@ public sealed class NpcService : INpcService, IDisposable
             || (relComp != null && relComp.IsValid && relComp.TryGetProperty<byte>("bIsPlayerVillager", out byte rpv) && rpv != 0);
 
         var loc = GameObjectResolver.GetActorLocation(npc);
-        string villageName = ResolveNpcVillageName(npc, isPlayerVillager, loc);
+        string villageName = ResolveNpcVillageName(npc, relComp, isPlayerVillager, loc);
+        bool isMerchant = DetectNpcIsMerchant(npc, relComp, role);
 
         var skills = new Dictionary<PlayerSkillType, float>(6);
         foreach (var (skillType, propName) in NpcSkillProperties)
@@ -340,7 +417,8 @@ public sealed class NpcService : INpcService, IDisposable
             loc,
             skills,
             partnerName,
-            childrenNames);
+            childrenNames,
+            IsMerchant: isMerchant);
     }
 
     public NpcSnapshot? FindByPersistentId(string persistentNpcId)
@@ -830,7 +908,7 @@ public sealed class NpcService : INpcService, IDisposable
         return npc.TryGetProperty<int>("Mood", out int npcMood) ? Math.Clamp(npcMood, -100, 100) : 0;
     }
 
-    private string ResolveNpcVillageName(UObject npc, bool isPlayerVillager, GameVector3 location)
+    private string ResolveNpcVillageName(UObject npc, UObject? relComp, bool isPlayerVillager, GameVector3 location)
     {
         if (npc.TryGetStringProperty("VillageName", out var vn) && !string.IsNullOrWhiteSpace(vn))
         {
@@ -856,7 +934,107 @@ public sealed class NpcService : INpcService, IDisposable
             return "Player Village";
         }
 
+        if (TryReadSettlementReferenceName(npc, out var npcSettlement)
+            || TryReadSettlementReferenceName(relComp, out npcSettlement))
+        {
+            return npcSettlement;
+        }
+
         return _worldEnv.ResolveNearestSettlement(location) ?? string.Empty;
+    }
+
+    private static bool TryReadSettlementReferenceName(UObject? source, out string settlementName)
+    {
+        settlementName = string.Empty;
+        if (source == null || !source.IsValid)
+        {
+            return false;
+        }
+
+        var settlementRef = source.GetObjectProperty("SettlementReference");
+        if (settlementRef == null || !settlementRef.IsValid)
+        {
+            return false;
+        }
+
+        string[] propNames = { "VillageName", "TownName", "SettlementName", "DisplayName", "Name" };
+        foreach (string prop in propNames)
+        {
+            if (settlementRef.TryGetStringProperty(prop, out var value)
+                && !string.IsNullOrWhiteSpace(value)
+                && !GameObjectResolver.IsRawUninitializedNpcName(value))
+            {
+                settlementName = value.Trim();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool DetectNpcIsMerchant(UObject npc, UObject? relComp, string role)
+    {
+        if (IsMerchantProfessionName(role))
+        {
+            return true;
+        }
+
+        return HasMerchantComponentOrFlag(npc) || HasMerchantComponentOrFlag(relComp);
+    }
+
+    private static bool HasMerchantComponentOrFlag(UObject? target)
+    {
+        if (target == null || !target.IsValid)
+        {
+            return false;
+        }
+
+        foreach (string compProp in MerchantComponentPropertyNames)
+        {
+            var comp = target.GetObjectProperty(compProp);
+            if (comp != null && comp.IsValid)
+            {
+                return true;
+            }
+        }
+
+        if ((target.TryGetProperty<byte>("bIsMerchant", out byte isMerchantByte) && isMerchantByte != 0)
+            || (target.TryGetProperty<byte>("IsTrader", out byte isTraderByte) && isTraderByte != 0))
+        {
+            return true;
+        }
+
+        if (target.TryGetStringProperty("MerchantType", out string merchantTypeStr))
+        {
+            string trimmed = merchantTypeStr.Trim();
+            if (!string.IsNullOrEmpty(trimmed)
+                && !string.Equals(trimmed, "None", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(trimmed, "0", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        else if (target.GetClass()?.TryGetPropertyOffset("MerchantType", out _, out int elemSize) == true)
+        {
+            if (elemSize == 1 && target.TryGetProperty<byte>("MerchantType", out byte mtByte) && mtByte != 0)
+            {
+                return true;
+            }
+
+            if (elemSize == 4 && target.TryGetProperty<int>("MerchantType", out int mtInt) && mtInt > 0)
+            {
+                return true;
+            }
+
+            if (elemSize == 8 && target.TryGetProperty<FName>("MerchantType", out FName mtName)
+                && !mtName.IsNone
+                && !string.Equals(mtName.ToString(), "None", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryUpdateDialogueStatText(UObject dialogue, string widgetPropName, int value)

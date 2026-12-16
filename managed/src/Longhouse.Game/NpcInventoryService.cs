@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using Longhouse.Butter;
 using Longhouse.Interop;
 using Longhouse.UE5;
 
@@ -28,13 +30,51 @@ public interface INpcInventoryService
 /// Default implementation of <see cref="INpcInventoryService"/> delegating to shared
 /// <see cref="InventoryService"/> inventory helpers.
 /// </summary>
-public sealed class NpcInventoryService : INpcInventoryService
+public sealed class NpcInventoryService : INpcInventoryService, IDisposable
 {
-    private readonly IItemCatalogService _catalog;
+    private static readonly TimeSpan ComponentCacheTtl = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan ItemsCacheTtl = TimeSpan.FromSeconds(3);
 
-    public NpcInventoryService(IItemCatalogService catalog)
+    internal static event Action<nint>? ActorInventoryMutated;
+
+    private readonly IItemCatalogService _catalog;
+    private readonly ConcurrentDictionary<nint, (nint InvPtr, bool HasInventory, DateTime CheckedUtc)> _componentCache = new();
+    private readonly ConcurrentDictionary<nint, (IReadOnlyList<InventoryStack> Items, DateTime CachedUtc)> _itemsCache = new();
+    private readonly List<IDisposable> _subscriptions = new();
+    private long _cacheGeneration;
+    private int _disposed;
+
+    public NpcInventoryService(IItemCatalogService catalog, IEventBus? eventBus = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
+        ActorInventoryMutated += OnActorInventoryMutated;
+
+        if (eventBus != null)
+        {
+            _subscriptions.Add(eventBus.Subscribe<SaveLoadedEvent>(_ => InvalidateNpcCache(0)));
+            _subscriptions.Add(eventBus.Subscribe<NewCampaignStartedEvent>(_ => InvalidateNpcCache(0)));
+        }
+    }
+
+    internal static void NotifyActorInventoryMutated(nint npcActorPtr)
+        => ActorInventoryMutated?.Invoke(npcActorPtr);
+
+    /// <summary>
+    /// Invalidates cached component/item snapshots for <paramref name="npcActorPtr"/>,
+    /// or all cached NPC entries when <paramref name="npcActorPtr"/> is <c>0</c>.
+    /// </summary>
+    public void InvalidateNpcCache(nint npcActorPtr = 0)
+    {
+        Interlocked.Increment(ref _cacheGeneration);
+        if (npcActorPtr == 0)
+        {
+            _itemsCache.Clear();
+            _componentCache.Clear();
+            return;
+        }
+
+        _itemsCache.TryRemove(npcActorPtr, out _);
+        _componentCache.TryRemove(npcActorPtr, out _);
     }
 
     public bool HasInventoryComponent(nint npcActorPtr)
@@ -64,10 +104,27 @@ public sealed class NpcInventoryService : INpcInventoryService
     {
         if (!TryResolveLiveNpcInventory(npcActorPtr, out var inv))
         {
+            _itemsCache.TryRemove(npcActorPtr, out _);
             return Array.Empty<InventoryStack>();
         }
 
-        return InventoryService.ReadInventoryStacks(inv!, _catalog);
+        DateTime now = DateTime.UtcNow;
+        if (_itemsCache.TryGetValue(npcActorPtr, out var cached) &&
+            (now - cached.CachedUtc) < ItemsCacheTtl)
+        {
+            return cached.Items;
+        }
+
+        long generation = Interlocked.Read(ref _cacheGeneration);
+        var items = InventoryService.ReadInventoryStacks(inv!, _catalog);
+        IReadOnlyList<InventoryStack> snapshot = items is InventoryStack[] arr ? arr : items.ToArray();
+
+        if (Interlocked.Read(ref _cacheGeneration) == generation)
+        {
+            _itemsCache[npcActorPtr] = (snapshot, DateTime.UtcNow);
+        }
+
+        return snapshot;
     }
 
     public bool TryAddNpcItem(nint npcActorPtr, string itemRowNameOrAlias, int count)
@@ -80,14 +137,24 @@ public sealed class NpcInventoryService : INpcInventoryService
         }
 
         string canonical = InventoryService.ResolveCanonicalRowName(_catalog, itemRowNameOrAlias);
+        bool succeeded;
         if (InventoryService.IsCoinRowName(canonical))
         {
             int scaledUnits = InventoryService.ScaleCoinsToInternalUnits(count);
-            return InventoryService.TryGiveItemOnComponent(inv!, "Coin", scaledUnits, condition: 100f, freshness: 100f, notify: false)
+            succeeded = InventoryService.TryGiveItemOnComponent(inv!, "Coin", scaledUnits, condition: 100f, freshness: 100f, notify: false)
                 || InventoryService.TryGiveItemOnComponent(inv!, "Coins", scaledUnits, condition: 100f, freshness: 100f, notify: false);
         }
+        else
+        {
+            succeeded = InventoryService.TryGiveItemOnComponent(inv!, canonical, count, condition: 100f, freshness: 100f, notify: false);
+        }
 
-        return InventoryService.TryGiveItemOnComponent(inv!, canonical, count, condition: 100f, freshness: 100f, notify: false);
+        if (succeeded)
+        {
+            InvalidateNpcCache(npcActorPtr);
+        }
+
+        return succeeded;
     }
 
     public bool TryRemoveNpcItem(nint npcActorPtr, string itemRowNameOrAlias, int count)
@@ -100,21 +167,55 @@ public sealed class NpcInventoryService : INpcInventoryService
         }
 
         string canonical = InventoryService.ResolveCanonicalRowName(_catalog, itemRowNameOrAlias);
+        bool succeeded;
         if (InventoryService.IsCoinRowName(canonical))
         {
             int scaledUnits = InventoryService.ScaleCoinsToInternalUnits(count);
-            return InventoryService.TryRemoveScaledCoins(inv!, scaledUnits, _catalog, notify: false);
+            succeeded = InventoryService.TryRemoveScaledCoins(inv!, scaledUnits, _catalog, notify: false);
         }
-
-        if (InventoryService.TryFindItemCount(inv!, canonical, _catalog, out int available) && available < count)
+        else if (InventoryService.TryFindItemCount(inv!, canonical, _catalog, out int available) && available < count)
         {
             return false;
         }
+        else
+        {
+            succeeded = InventoryService.TryTakeItemOnComponent(inv!, canonical, count, notify: false);
+        }
 
-        return InventoryService.TryTakeItemOnComponent(inv!, canonical, count, notify: false);
+        if (succeeded)
+        {
+            InvalidateNpcCache(npcActorPtr);
+        }
+
+        return succeeded;
     }
 
-    private static bool TryResolveLiveNpcInventory(nint npcActorPtr, out UObject? inv)
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        ActorInventoryMutated -= OnActorInventoryMutated;
+        foreach (var sub in _subscriptions)
+        {
+            sub.Dispose();
+        }
+
+        _subscriptions.Clear();
+        InvalidateNpcCache(0);
+    }
+
+    private void OnActorInventoryMutated(nint npcActorPtr)
+    {
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            InvalidateNpcCache(npcActorPtr);
+        }
+    }
+
+    private bool TryResolveLiveNpcInventory(nint npcActorPtr, out UObject? inv)
     {
         inv = null;
         if (!NativeHostBridge.IsInitialized || npcActorPtr == 0)
@@ -122,14 +223,43 @@ public sealed class NpcInventoryService : INpcInventoryService
             return false;
         }
 
-        var npc = new UObject(npcActorPtr);
-        if (!npc.IsValid)
+        DateTime now = DateTime.UtcNow;
+        if (_componentCache.TryGetValue(npcActorPtr, out var cached) &&
+            (now - cached.CheckedUtc) < ComponentCacheTtl)
         {
+            if (!cached.HasInventory)
+            {
+                return false;
+            }
+
+            if (cached.InvPtr != 0 &&
+                NativeHostBridge.GetObjectClass(npcActorPtr) != 0 &&
+                NativeHostBridge.GetObjectClass(cached.InvPtr) != 0)
+            {
+                inv = new UObject(cached.InvPtr);
+                return true;
+            }
+        }
+
+        long generation = Interlocked.Read(ref _cacheGeneration);
+        var npc = new UObject(npcActorPtr);
+        if (!npc.IsValid || NativeHostBridge.GetObjectClass(npcActorPtr) == 0)
+        {
+            _componentCache.TryRemove(npcActorPtr, out _);
+            _itemsCache.TryRemove(npcActorPtr, out _);
             return false;
         }
 
         var candidate = InventoryService.ResolveInventoryComponent(npc);
-        if (!InventoryService.HasLiveInventoryComponent(candidate))
+        bool hasInventory = InventoryService.HasLiveInventoryComponent(candidate);
+        nint invPtr = hasInventory && candidate != null ? candidate.Address : 0;
+
+        if (Interlocked.Read(ref _cacheGeneration) == generation)
+        {
+            _componentCache[npcActorPtr] = (invPtr, hasInventory, DateTime.UtcNow);
+        }
+
+        if (!hasInventory || invPtr == 0)
         {
             return false;
         }

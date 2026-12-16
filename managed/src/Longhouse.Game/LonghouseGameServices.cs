@@ -106,15 +106,15 @@ public static class LonghouseGameServices
         var player = new PlayerService(eventBus, hooks, logger);
         var itemCatalog = new ItemCatalogService();
         var inventory = new InventoryService(player, itemCatalog);
-        var npcInventory = new NpcInventoryService(itemCatalog);
+        var npcInventory = new NpcInventoryService(itemCatalog, eventBus);
         var trade = new TradeService(eventBus, hooks, logger);
         var worldEnv = new WorldEnvironmentService(lifecycle, eventBus);
-        var npc = new NpcService(player, worldEnv, eventBus, hooks, logger);
+        var dialogueUi = new DialogueUiService(hooks, logger);
+        var npc = new NpcService(player, worldEnv, eventBus, hooks, logger, dialogueUi);
         var npcNav = new NpcNavigationService(worldEnv, npc);
         var npcCombat = new NpcCombatSupportService(eventBus, hooks, logger);
         var npcAnim = new NpcAnimationService();
         var village = new VillageService();
-        var dialogueUi = new DialogueUiService(hooks, logger);
         var speechBubble = new WorldSpeechBubbleService();
         var crime = new CrimeService(eventBus, hooks, logger);
 
@@ -136,6 +136,7 @@ public static class LonghouseGameServices
         var disposables = new List<IDisposable>
         {
             player,
+            npcInventory,
             trade,
             npc,
             npcCombat,
@@ -143,6 +144,12 @@ public static class LonghouseGameServices
             worldEnv,
             crime
         };
+
+        if (eventBus != null)
+        {
+            disposables.Add(eventBus.Subscribe<SaveLoadedEvent>(_ => itemCatalog.InvalidateLiveCache()));
+            disposables.Add(eventBus.Subscribe<NewCampaignStartedEvent>(_ => itemCatalog.InvalidateLiveCache()));
+        }
 
         return new LonghouseGameServiceContainer(
             player,

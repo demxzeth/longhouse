@@ -83,6 +83,11 @@ public interface IWorldEnvironmentService
     WeatherSnapshot GetWeather();
 
     /// <summary>
+    /// Returns the active map region identifier: strictly <c>"Valley"</c> or <c>"Oxbow"</c>.
+    /// </summary>
+    string GetCurrentMapRegion();
+
+    /// <summary>
     /// Resolves the nearest settlement (player village, live marker, or static Valley/Oxbow settlement)
     /// within <paramref name="maxRadiusMeters"/> of <paramref name="worldLocation"/>.
     /// </summary>
@@ -151,6 +156,19 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
         "BP_Village_C",
         "BP_Settlement_C",
         "BP_VillageMarker_C"
+    };
+
+    private static readonly string[] MapHintPropertyNames =
+    {
+        "MapName",
+        "CurrentMapName",
+        "CurrentMap",
+        "WorldName",
+        "LevelName",
+        "CampaignMap",
+        "SelectedMap",
+        "MapType",
+        "Map"
     };
 
     private static readonly TimeSpan SettlementCacheTtl = TimeSpan.FromSeconds(20);
@@ -253,6 +271,17 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
         return new WeatherSnapshot(WeatherKind.Clear, TemperatureCelsius: 16.0f, WindStrength: 0.1f, PrecipitationIntensity: 0.0f);
     }
 
+    public string GetCurrentMapRegion()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return "Valley";
+        }
+
+        var cache = GetOrRefreshSettlementCache();
+        return IsOxbowMap(cache.ActiveMapName) ? "Oxbow" : "Valley";
+    }
+
     public string? ResolveNearestSettlement(GameVector3 worldLocation, float maxRadiusMeters = 350f)
     {
         if (maxRadiusMeters <= 0f || float.IsNaN(maxRadiusMeters) || float.IsInfinity(maxRadiusMeters))
@@ -262,7 +291,7 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
 
         if (!NativeHostBridge.IsInitialized)
         {
-            return ResolveNearestSettlementFromCoordinates(worldLocation, activeMapHint: null, maxRadiusMeters);
+            return ResolveNearestSettlementFromCoordinates(worldLocation, "Valley", maxRadiusMeters);
         }
 
         var cache = GetOrRefreshSettlementCache();
@@ -302,8 +331,9 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
             return nearestLiveName;
         }
 
-        // 3) Fall back to static Valley/Oxbow settlement coordinate lookup
-        return ResolveNearestSettlementFromCoordinates(worldLocation, cache.ActiveMapName, maxRadiusMeters);
+        // 3) Fall back strictly to the active region's static settlement coordinate table
+        string activeRegion = IsOxbowMap(cache.ActiveMapName) ? "Oxbow" : "Valley";
+        return ResolveNearestSettlementFromCoordinates(worldLocation, activeRegion, maxRadiusMeters);
     }
 
     private SettlementCacheSnapshot GetOrRefreshSettlementCache()
@@ -349,13 +379,14 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
             }
         }
 
+        var markerArray = markers.ToArray();
         return new SettlementCacheSnapshot
         {
             CachedAtUtc = now,
             PlayerBuildings = buildings.ToArray(),
             PlayerVillageName = playerVillageName,
-            LiveMarkers = markers.ToArray(),
-            ActiveMapName = DetectActiveMapName()
+            LiveMarkers = markerArray,
+            ActiveMapName = DetectActiveMapName(markerArray)
         };
     }
 
@@ -478,6 +509,107 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
         return false;
     }
 
+    /// <summary>
+    /// Classifies a map hint, full UE object path, or property string into <c>"Oxbow"</c>,
+    /// <c>"Valley"</c>, or <c>null</c> when undetermined.
+    /// </summary>
+    public static string? ClassifyMapRegionHint(string? mapHint)
+    {
+        if (string.IsNullOrWhiteSpace(mapHint))
+        {
+            return null;
+        }
+
+        if (IsOxbowMap(mapHint))
+        {
+            return "Oxbow";
+        }
+
+        if (IsExplicitValleyMap(mapHint))
+        {
+            return "Valley";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="settlementName"/> matches an Oxbow settlement
+    /// (<c>Piastovia</c>, <c>Klonica</c>, <c>Ostoya</c>, <c>Skauki</c>, or Russian aliases).
+    /// </summary>
+    public static bool IsOxbowSettlementName(string? settlementName)
+        => MatchesAnySettlementName(OxbowSettlements, settlementName);
+
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="settlementName"/> matches a Valley settlement.
+    /// </summary>
+    public static bool IsValleySettlementName(string? settlementName)
+        => MatchesAnySettlementName(ValleySettlements, settlementName);
+
+    /// <summary>
+    /// Deterministically resolves the active map region (<c>"Oxbow"</c> or <c>"Valley"</c>)
+    /// from UE object/property hints and live settlement marker names, defaulting safely to <c>"Valley"</c>.
+    /// </summary>
+    public static string ResolveMapRegionFromHints(
+        IEnumerable<string?>? objectOrPropertyHints,
+        IEnumerable<string?>? liveMarkerNames = null)
+    {
+        if (objectOrPropertyHints != null)
+        {
+            foreach (string? hint in objectOrPropertyHints)
+            {
+                string? region = ClassifyMapRegionHint(hint);
+                if (region != null)
+                {
+                    return region;
+                }
+            }
+        }
+
+        if (liveMarkerNames != null)
+        {
+            foreach (string? markerName in liveMarkerNames)
+            {
+                if (IsOxbowSettlementName(markerName))
+                {
+                    return "Oxbow";
+                }
+            }
+
+            foreach (string? markerName in liveMarkerNames)
+            {
+                if (IsValleySettlementName(markerName))
+                {
+                    return "Valley";
+                }
+            }
+        }
+
+        return "Valley";
+    }
+
+    private static bool MatchesAnySettlementName(SettlementEntry[] entries, string? settlementName)
+    {
+        if (string.IsNullOrWhiteSpace(settlementName))
+        {
+            return false;
+        }
+
+        string trimmed = settlementName.Trim();
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (string.Equals(entries[i].Name, trimmed, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entries[i].RussianAlias, trimmed, StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains(entries[i].Name, StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains(entries[i].RussianAlias, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsOxbowMap(string? mapHint)
         => !string.IsNullOrWhiteSpace(mapHint)
            && mapHint.Contains("Oxbow", StringComparison.OrdinalIgnoreCase);
@@ -487,40 +619,61 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
            && (mapHint.Contains("Valley", StringComparison.OrdinalIgnoreCase)
                || mapHint.Contains("Map_Gameplay", StringComparison.OrdinalIgnoreCase));
 
-    private static string? DetectActiveMapName()
+    private static string DetectActiveMapName(IReadOnlyList<CachedSettlementMarker>? liveMarkers = null)
     {
         if (!NativeHostBridge.IsInitialized)
         {
-            return null;
+            return "Valley";
         }
 
-        string?[] candidates =
+        UObject?[] objects =
         {
-            GameObjectResolver.FindTimeManager()?.GetFullName(),
-            GameObjectResolver.FindGameMode()?.GetFullName(),
-            GameObjectResolver.FindGameInstance()?.GetFullName()
+            GameObjectResolver.FindTimeManager(),
+            GameObjectResolver.FindGameMode(),
+            GameObjectResolver.FindVillageManager(),
+            GameObjectResolver.FindPlayerController(),
+            GameObjectResolver.FindGameInstance()
         };
 
-        foreach (string? fullName in candidates)
+        var hints = new List<string?>(objects.Length * 2);
+        foreach (var obj in objects)
         {
-            if (string.IsNullOrWhiteSpace(fullName))
+            if (obj == null || !obj.IsValid)
             {
                 continue;
             }
 
-            if (fullName.Contains("Oxbow", StringComparison.OrdinalIgnoreCase))
+            string fullName = obj.GetFullName();
+            if (!string.IsNullOrWhiteSpace(fullName))
+            {
+                hints.Add(fullName);
+            }
+
+            if (obj.TryGetProperty<byte>("bIsOxbow", out byte isOxbow) && isOxbow != 0)
             {
                 return "Oxbow";
             }
 
-            if (fullName.Contains("Valley", StringComparison.OrdinalIgnoreCase)
-                || fullName.Contains("Map_Gameplay", StringComparison.OrdinalIgnoreCase))
+            foreach (string prop in MapHintPropertyNames)
             {
-                return "Valley";
+                if (obj.TryGetStringProperty(prop, out string propValue) && !string.IsNullOrWhiteSpace(propValue))
+                {
+                    hints.Add(propValue);
+                }
             }
         }
 
-        return null;
+        string[]? markerNames = null;
+        if (liveMarkers != null && liveMarkers.Count > 0)
+        {
+            markerNames = new string[liveMarkers.Count];
+            for (int i = 0; i < liveMarkers.Count; i++)
+            {
+                markerNames[i] = liveMarkers[i].Name;
+            }
+        }
+
+        return ResolveMapRegionFromHints(hints, markerNames);
     }
 
     private static string ReadPlayerVillageName()
