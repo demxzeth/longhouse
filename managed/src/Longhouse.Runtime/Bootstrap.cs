@@ -13,6 +13,7 @@ public sealed class LonghouseHostRuntime
     public ModLoader ModLoader { get; }
     public IEventBus EventBus { get; }
     public IGameLifecycleService GameLifecycle { get; }
+    public ISaveSessionService SaveSession { get; }
     public IModPersistenceService Persistence { get; }
     public ILocalizationService Localization { get; }
     public IHotkeyService Hotkeys { get; }
@@ -37,6 +38,7 @@ public sealed class LonghouseHostRuntime
         ILogger logger = new LonghouseLogger("Longhouse.Runtime");
         EventBus = new EventBus(ex => logger.Error($"EventBus subscriber error: {ex.Message}"));
         GameLifecycle = new GameLifecycleService(EventBus);
+        SaveSession = new SaveSessionService();
         Persistence = new JsonModPersistenceService(longhouseDir);
         Localization = new JsonLocalizationService();
         Hotkeys = new HotkeyService();
@@ -45,11 +47,12 @@ public sealed class LonghouseHostRuntime
         GameThreadDispatcher = new GameThreadDispatcher();
         UFunctionHooks = new UFunctionHookRegistry();
         ManagedPatches = new ManagedPatchRegistry();
-        LifecycleObserver = new GameLifecycleObserver(GameLifecycle, UFunctionHooks, logger);
+        LifecycleObserver = new GameLifecycleObserver(GameLifecycle, UFunctionHooks, logger, SaveSession);
         // TODO - Coop: register Co-Op services here.
 
         services.Register(EventBus);
         services.Register(GameLifecycle);
+        services.Register(SaveSession);
         services.Register(Persistence);
         services.Register(Localization);
         services.Register(Hotkeys);

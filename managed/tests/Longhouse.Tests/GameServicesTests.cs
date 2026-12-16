@@ -3,6 +3,7 @@ using Longhouse.Core;
 using Longhouse.Game;
 using Longhouse.Interop;
 using Longhouse.Patching;
+using Longhouse.Runtime;
 using Xunit;
 
 namespace Longhouse.Tests;
@@ -169,10 +170,11 @@ public sealed class GameServicesTests
 
         using var container = LonghouseGameServices.RegisterAll(services);
 
-        // Verify all 13 interfaces resolve from DI
+        // Verify all 14 interfaces resolve from DI
         Assert.Same(container.Player, services.GetService(typeof(IPlayerService)));
         Assert.Same(container.ItemCatalog, services.GetService(typeof(IItemCatalogService)));
         Assert.Same(container.Inventory, services.GetService(typeof(IInventoryService)));
+        Assert.Same(container.NpcInventory, services.GetService(typeof(INpcInventoryService)));
         Assert.Same(container.Trade, services.GetService(typeof(ITradeService)));
         Assert.Same(container.Npc, services.GetService(typeof(INpcService)));
         Assert.Same(container.NpcNavigation, services.GetService(typeof(INpcNavigationService)));
@@ -260,5 +262,186 @@ public sealed class GameServicesTests
         var sampleCrime = new CrimeEvent("Theft", 0x1234, new GameVector3(10, 20, 30), 100f, 50);
         container.Crime.ReportCrime(sampleCrime);
         Assert.Equal(sampleCrime, receivedCrime);
+    }
+
+    [Fact]
+    public void InventoryService_CoinScaling_ConvertsBetweenWholeCoinsAndInternalUnits()
+    {
+        Assert.Equal(10, InventoryService.CoinUnitsPerWholeCoin);
+        Assert.Equal(250, InventoryService.ScaleCoinsToInternalUnits(25));
+        Assert.Equal(0, InventoryService.ScaleCoinsToInternalUnits(0));
+        Assert.Equal(0, InventoryService.ScaleCoinsToInternalUnits(-5));
+        Assert.Equal(25, InventoryService.ScaleInternalUnitsToCoins(250));
+        Assert.Equal(2, InventoryService.ScaleInternalUnitsToCoins(25));
+    }
+
+    [Fact]
+    public void InventoryAndNpcInventoryServices_ReturnSafeDefaults_WhenOffline()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        var player = new PlayerService();
+        var catalog = new ItemCatalogService();
+        var inventory = new InventoryService(player, catalog);
+        var npcInventory = new NpcInventoryService(catalog);
+
+        var weight = inventory.GetPlayerWeightSummary();
+        Assert.NotNull(weight);
+        Assert.Equal(0f, weight.CurrentWeightKg);
+        Assert.Equal(0f, weight.MaxWeightKg);
+        Assert.Equal(0f, weight.OverloadThresholdKg);
+        Assert.Empty(inventory.GetPlayerEquippedItems());
+        Assert.False(inventory.TryTransferItemBetweenPlayerAndNpc(0x1234, "Coin", 10, playerToNpc: true));
+
+        Assert.False(npcInventory.HasInventoryComponent(0x1234));
+        Assert.Equal(0, npcInventory.GetNpcCoins(0x1234));
+        Assert.Empty(npcInventory.GetNpcItems(0x1234));
+        Assert.False(npcInventory.TryAddNpcItem(0x1234, "Wood", 1));
+        Assert.False(npcInventory.TryRemoveNpcItem(0x1234, "Wood", 1));
+    }
+
+    [Fact]
+    public void WorldEnvironmentService_SettlementLookup_ResolvesOfflineCutoffsAndCoordinates()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        var bus = new EventBus();
+        var lifecycle = new GameLifecycleService(bus);
+        var worldEnv = new WorldEnvironmentService(lifecycle);
+
+        // Live settlement resolution returns null offline when outside static settlements or zero radius
+        Assert.Null(worldEnv.GetCurrentPlayerSettlement());
+        Assert.Null(worldEnv.ResolveNearestSettlement(new GameVector3(500000f, 500000f, 0f)));
+        Assert.Null(worldEnv.ResolveNearestSettlement(GameVector3.Zero, maxRadiusMeters: 0f));
+
+        // Valley settlements
+        Assert.Equal(
+            "Gostovia",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(
+                new GameVector3(20500f, 15200f, 0f), "Valley", 350f));
+        Assert.Equal(
+            "Hornica",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(
+                new GameVector3(74000f, -95500f, 0f), "Map_Gameplay", 350f));
+
+        // Oxbow settlements
+        Assert.Equal(
+            "Piastovia",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(
+                new GameVector3(1000f, -1000f, 0f), "Oxbow", 350f));
+        Assert.Equal(
+            "Klonica",
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(
+                new GameVector3(-75200f, 64800f, 0f), "Oxbow", 350f));
+
+        // Max-radius cutoff returns null
+        Assert.Null(
+            WorldEnvironmentService.ResolveNearestSettlementFromCoordinates(
+                new GameVector3(60000f, 15000f, 0f), "Valley", 350f));
+
+        // EN and RU coordinate lookup
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Gostovia", "Valley", out var gostoviaEn));
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Гостовия", "Valley", out var gostoviaRu));
+        Assert.Equal(gostoviaEn, gostoviaRu);
+
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Hornica", null, out var hornicaEn));
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Горница", null, out var hornicaRu));
+        Assert.Equal(hornicaEn, hornicaRu);
+
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Piastovia", "Oxbow", out var piastoviaEn));
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Пястовия", "Oxbow", out var piastoviaRu));
+        Assert.Equal(piastoviaEn, piastoviaRu);
+
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Klonica", "Oxbow", out var klonicaEn));
+        Assert.True(WorldEnvironmentService.TryGetSettlementCoordinates("Клоница", "Oxbow", out var klonicaRu));
+        Assert.Equal(klonicaEn, klonicaRu);
+
+        Assert.False(WorldEnvironmentService.TryGetSettlementCoordinates("UnknownVillageXYZ", null, out _));
+    }
+
+    [Fact]
+    public void NpcService_FiltersRawNames_AndRefreshDialogueStatsReturnsFalseOffline()
+    {
+        NativeHostBridge.Reset();
+        Assert.False(NativeHostBridge.IsInitialized);
+
+        Assert.True(NpcService.IsRawUninitializedNpcName("BP_NPC_C_2147460726"));
+        Assert.True(NpcService.IsRawUninitializedNpcName(null));
+        Assert.False(NpcService.IsRawUninitializedNpcName("Uniegost"));
+
+        var player = new PlayerService();
+        var worldEnv = new WorldEnvironmentService();
+        using var npc = new NpcService(player, worldEnv);
+        Assert.False(npc.RefreshDialogueStats(0x1234, 0x5678));
+    }
+
+    [Fact]
+    public void NpcAnimationService_FindBestMontageMatch_RanksExactThenSuffixThenSubstring()
+    {
+        // Exact match wins over higher-scored suffix match
+        Assert.Equal(
+            "Wave",
+            NpcAnimationService.FindBestMontageMatch(
+                new[] { "AM_NPC_Emote_Wave", "Wave" },
+                new[] { "Wave" }));
+
+        // Suffix match wins over substring match
+        Assert.Equal(
+            "AM_Wave",
+            NpcAnimationService.FindBestMontageMatch(
+                new[] { "AM_NPC_Wave_Loop", "AM_Wave" },
+                new[] { "Wave" }));
+
+        // Substring match ranks NPC/Emote montages above Player montages
+        Assert.Equal(
+            "AM_NPC_Wave_Loop",
+            NpcAnimationService.FindBestMontageMatch(
+                new[] { "Player_Wave_Loop", "AM_NPC_Wave_Loop" },
+                new[] { "Wave" }));
+
+        // No match returns null
+        Assert.Null(
+            NpcAnimationService.FindBestMontageMatch(
+                new[] { "AM_NPC_Wave", "AM_NPC_Nod" },
+                new[] { "Backflip" }));
+    }
+
+    [Fact]
+    public void LonghouseHostRuntime_RegistersSaveSessionAndAllGameServices()
+    {
+        NativeHostBridge.Reset();
+        string tempRoot = Path.Combine(Path.GetTempPath(), "longhouse_runtime_test_" + Guid.NewGuid().ToString("N"));
+        string tempGame = Path.Combine(tempRoot, "Game");
+        string tempLh = Path.Combine(tempRoot, "Longhouse");
+        Directory.CreateDirectory(tempGame);
+        Directory.CreateDirectory(tempLh);
+
+        try
+        {
+            var runtime = new LonghouseHostRuntime(tempGame, tempLh);
+            try
+            {
+                Assert.NotNull(runtime.SaveSession);
+                Assert.IsAssignableFrom<ISaveSessionService>(runtime.SaveSession);
+                Assert.Null(runtime.SaveSession.ActiveSaveSlotName);
+                Assert.False(runtime.SaveSession.IsNewCampaignSession);
+                Assert.NotNull(runtime.GameServices.NpcInventory);
+                Assert.NotNull(runtime.GameServices.NpcNavigation);
+                Assert.Equal("Morning", runtime.GameServices.WorldEnvironment.GetDateTime().TimeOfDayLabel);
+            }
+            finally
+            {
+                runtime.Stop();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
     }
 }

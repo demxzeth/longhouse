@@ -24,7 +24,7 @@ public interface IMod
 - `Logger` (`ILogger`) — `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` (writes to `longhouse_native.log`)
 - `Config` (`IConfigService`) — `Load<T>(fileName = "config.json")` and `Save<T>(config, fileName = "config.json")` inside `ModDirectory`
 - `ModDirectory` / `LonghouseDirectory` (`string`)
-- `Services` (`IServiceProvider`) — resolves `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `ITextInputService`, `IModSettingsService`, `IGameThreadDispatcher`, `UFunctionHookRegistry`, and all 13 `Longhouse.Game` domain services
+- `Services` (`IServiceProvider`) — resolves `IEventBus`, `IGameLifecycleService`, `ISaveSessionService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `ITextInputService`, `IModSettingsService`, `IGameThreadDispatcher`, `UFunctionHookRegistry`, and all **14** `Longhouse.Game` domain services
 
 ### Dependency Resolution & Fault-Tolerant Diagnostics
 `ModDependencyResolver` performs a topological sort over `mod.json` `dependencies` (detecting missing required dependencies and cycles) and uses `loadPriority` as a deterministic tie-breaker.
@@ -81,7 +81,7 @@ hook?.Enable();
 
 ## 3. `Longhouse.Butter` — Shared Services
 
-### `IEventBus` & `IGameLifecycleService`
+### `IEventBus`, `IGameLifecycleService` & `ISaveSessionService`
 Publish and subscribe to typed events with optional priority and cancellation (`ICancellableEvent`):
 
 ```csharp
@@ -94,15 +94,31 @@ if (Context.Services.GetService(typeof(IEventBus)) is IEventBus eventBus)
 }
 ```
 
-Built-in lifecycle events in `Longhouse.Butter` are **auto-wired** by `Longhouse.Runtime.GameLifecycleObserver` (0.5 s throttled polling of `BP_TimeManager_C.Time` and `PC_Player_C.PlayerCharacterReference`, explicitly ignoring `P_InitPawn_C`, plus `ProcessEvent` hooks on `GameplayStatics.LoadGameFromSlot` / `SaveGameToSlot`):
+Built-in lifecycle events in `Longhouse.Butter` are **auto-wired** by `Longhouse.Runtime.GameLifecycleObserver`:
+- 0.5 s throttled polling of `BP_TimeManager_C.Time` (`StGameTime` — 24-byte `[Hour, Minute, Second, Season, Day, Year]` struct), updating `IGameLifecycleService.CurrentMinute` and `CurrentHour` (defaults to `8`);
+- 0.5 s throttled polling of `PC_Player_C.PlayerCharacterReference` (explicitly ignoring `P_InitPawn_C`), with a **Continue from Main Menu** fallback (`SaveLoadedEvent` emitted on non-`P_InitPawn_C` spawn when no load or new campaign fired in the previous 3 s);
+- `ProcessEvent` hooks on live Medieval Dynasty save, load, and new-campaign `UFunction`s (`GM_MedievalDynasty_C`: `BPI_QuickSave`, `BPI_AutoSave`, `BPI_SaveGameToSelectedSlot`, `BPI_CreateNewSaveGame`, `BPI_SaveData`, `BPI_LoadGameFromSelectedSlot`, `BPI_QuickLoad`, `BPI_OnSaveLoad`, `SaveLoadTasksEnd`, `LoadNewGameMaps`; `BP_SystemsManager_C:SaveSystems`; `BP_VillageManager_C:LoadSaveFileIntoSystem_OnFinish`; `GameplayStatics`) with a 2-second debounce window;
+- ~1 s fallback `*.sav` directory watcher on `%LOCALAPPDATA%\Medieval_Dynasty\Saved\SaveGames` (captures initial baseline on `Start()` without spurious events).
+
+Lifecycle event types:
 - `GameInitializedEvent(string GameVersion)`
 - `GameTickEvent(float DeltaSeconds)` (~60 Hz native Game Thread tick)
-- `SaveLoadedEvent(string SaveSlotName)`
-- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent` — set `IsCancelled = true` to skip original `SaveGameToSlot`)
+- `SaveLoadedEvent(string SaveSlotName, string? SaveFilePath = null, bool IsQuickOrAutoSave = false)`
+- `SaveSavingEvent(string SaveSlotName, string? SaveFilePath = null, bool IsQuickOrAutoSave = false)` (`ICancellableEvent` — set `IsCancelled = true` to cancel the hooked save call)
+- `NewCampaignStartedEvent(string WorldKey)`
 - `SeasonChangedEvent(Season PreviousSeason, Season NewSeason, int Year)`
 - `DayChangedEvent(int NewDay, Season CurrentSeason, int Year)`
 - `HourChangedEvent(int NewHour, int CurrentDay, Season CurrentSeason, int Year)`
 - `PlayerSpawnedEvent(nint PlayerControllerPtr, nint PawnPtr)`
+
+**`ISaveSessionService`** tracks the active save slot, last touched `.sav` file path, and whether the current session started as a new campaign:
+```csharp
+if (Context.Services.GetService(typeof(ISaveSessionService)) is ISaveSessionService saveSession &&
+    Context.Services.GetService(typeof(IGameLifecycleService)) is IGameLifecycleService lifecycle)
+{
+    Logger.Info($"Slot: {saveSession.ActiveSaveSlotName ?? "none"} | File: {saveSession.LastTouchedSaveFilePath} | Time: {lifecycle.CurrentHour:00}:{lifecycle.CurrentMinute:00}");
+}
+```
 
 ### `IModPersistenceService`
 Store per-mod, per-save-slot JSON data under `Longhouse/SaveData/`:
@@ -283,35 +299,42 @@ string? classJson = cls?.ExportMetadataJson(includeSuper: true);
 
 ## 5. `Longhouse.Game` — Medieval Dynasty Domain Services
 
-`Longhouse.Game` provides 13 null-safe, high-level domain services registered automatically by `Bootstrap` via `LonghouseGameServices.RegisterAll(...)`. All services resolve through `Context.Services.GetService(typeof(IService))` and degrade safely when the native runtime is offline (e.g. in unit tests).
+`Longhouse.Game` provides **14** null-safe, high-level domain services registered automatically by `Bootstrap` via `LonghouseGameServices.RegisterAll(...)`. All services resolve through `Context.Services.GetService(typeof(IService))` and degrade safely when the native runtime is offline (e.g. in unit tests).
 
 | Service Interface | Key Capabilities |
 |---|---|
 | `IPlayerService` | `GetPlayerCharacter()` (resolves `BP_PlayerCharacter_C`, explicitly ignores `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)` (via `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`), `AdjustStat(PlayerStatKind, float)` (on `BP_CharacterStatsComponent`, preserving normalized `0.0..1.0` scale), `PlayerDamaged` event |
 | `IItemCatalogService` | `DT_Items` catalog lookup via `GetAllItems()`, `FindByRowName()`, `FindByNameOrAlias()`, `RegisterAlias()`, `RegisterItem()`, `RefreshFromDataTable()` |
-| `IInventoryService` | Operates on `BP_PlayerCharacter_C.InventoryComponent` via `UFunctionCall` (`AddItemToInventory_BPI`, `RemoveItemFromInventory_ForTransfer`; coins use `FName("Coin")` with fallback `"Coins"`): `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
+| `IInventoryService` | Operates on `BP_PlayerCharacter_C.InventoryComponent` via `UFunctionCall` (`AddItemToInventory_BPI`, `RemoveItemFromInventory_ForTransfer`; coins scale `1:10` via `CoinUnitsPerWholeCoin = 10`, `FName("Coin")` with fallback `"Coins"`): `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `GetPlayerWeightSummary()` (`PlayerWeightSummary`), `GetPlayerEquippedItems()`, `TryTransferItemBetweenPlayerAndNpc()`, `TryDepositToPlayerVillageStorage()` |
+| `INpcInventoryService` | Live NPC inventories and coin balances (`1:10` coin scaling): `HasInventoryComponent()`, `GetNpcCoins()`, `GetNpcItems()`, `TryAddNpcItem()`, `TryRemoveNpcItem()` |
 | `ITradeService` | `OpenTradeWindow(merchantActorPtr)`, disposable `SetTemporaryPriceModifier(buyMult, sellMult, merchantActorPtr)`, `GetEffectivePriceModifier()`, `TransactionCompleted` event |
-| `INpcService` | Deterministic `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()`, `GetFromActor()`, `FindByPersistentId()`, `FindNearbyNpcs()`, `SetAffection()`, `SetMood()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, `GiftGivenToNpc` event |
-| `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` |
+| `INpcService` | Deterministic `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()` (`PC_Player_C` → `BP_RelationsComponent.InDialogueCharacter` with 6 m `SpeakerName` fallback), `GetFromActor()` (reads `BP_CharacterStatsComponent_C` / `BP_CharacterRelationsComponent_C`, auto-fills empty `VillageName`), `FindByPersistentId()`, `FindNearbyNpcs()` (filters uninitialized `BP_NPC_C_*` actors), `SetAffection()` and `SetMood()` (auto-refreshing `UI_Dialogue_C`), `RefreshDialogueStats()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, `GiftGivenToNpc` event |
+| `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` (player `BP_MasterBuild_C` buildings, Valley/Oxbow EN/RU settlements, live landmarks, live NPCs) |
 | `INpcCombatSupportService` | `FindHostilesInRadius()`, `TryCommandNativeAttack()`, `ApplyCompanionStrike()` (invokes `UGameplayStatics::ApplyDamage` via `UFunctionCall`), `HostileKilledNearby` event |
-| `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()`, `StopActiveEmote()` |
+| `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()` (session-cached `UAnimMontage` `GObjects` lookup + `Mesh.GetAnimInstance().Montage_Play`), `StopActiveEmote()` (`Montage_Stop`) |
 | `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()` (`DynastyReputation` is strictly `int32` / `int`, offset `784`, never `float`), `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
 | `IDialogueUiService` | `RegisterCustomTopOption()` (returns `IDisposable`, Prefix hook on `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` with `SkipOriginal = true` without shifting vanilla reply indices `0..N-1`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()` (resolves `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`), `TriggerVanillaReply()`, `ShowHudToast()` |
 | `IWorldSpeechBubbleService` | `ShowBubbleAboveNpc(npcActorPtr, text, durationSeconds)` |
-| `IWorldEnvironmentService` | `GetDateTime()` (`GameDateTime` with `TimeOfDayLabel`), `GetWeather()` (`WeatherSnapshot`) |
+| `IWorldEnvironmentService` | `GetDateTime()` (reads `BP_TimeManager_C.Time` as 24-byte `StGameTime`), `GetWeather()` (`WeatherSnapshot`), `ResolveNearestSettlement(worldLocation, maxRadiusMeters = 350f)`, `GetCurrentPlayerSettlement()` |
 | `ICrimeService` | `CrimeCommitted` event, `ReportCrime(CrimeEvent)` |
 
 ### Verified UE 4.27 Live Details (Medieval Dynasty)
 
-When using `Longhouse.Game` or calling UE 4.27 reflection APIs directly, note these live-verified game behaviors:
+When using `Longhouse.Game` or calling UE 4.27 reflection APIs directly, note these live-verified game behaviors (see [v0.1.0 Live-Game Fixes & New APIs (RU)](../releases/v0.1.0-live-game-fixes-and-api.md)):
 
 1. **`VillageService` (`DynastyReputation`):** strictly **`int32`** (`int`, offset `784`), never `float`.
-2. **`InventoryService` (`BP_PlayerCharacter_C.InventoryComponent`):** invokes inventory functions via `UFunctionCall`:
+2. **`InventoryService` & `INpcInventoryService` (`InventoryComponent`):** invokes inventory functions via `UFunctionCall`:
    - `AddItemToInventory_BPI` with `PassCondition=1`, `UpdateInventory=1`, `CountAsPickUp=1`;
    - `RemoveItemFromInventory_ForTransfer` with `ItemName`, `UpdateInventory=1`;
-   - coins are `FName("Coin")` with fallback `"Coins"`.
+   - coins are stored in tenths (**`1:10`**, `CoinUnitsPerWholeCoin = 10`) under `FName("Coin")` (fallback `"Coins"`): `TryAddPlayerCoins(25)` grants 25 whole coins (`250` internal units), symmetric with `GetPlayerCoins()` / `TryRemovePlayerCoins()` / `GetNpcCoins()`;
+   - `GetPlayerEquippedItems()` collects strictly equipped/slotted items (`IsEquipped`, `GetCurrentlyEquippedItem`, `ArmorCharacter` / `FindArmor`, `QuickSlots`) without backpack items.
 3. **`PlayerService` (`BP_CharacterStatsComponent`):** reads and writes vitals/status properties on child component `BP_CharacterStatsComponent` (`health`, `water`, `Food`, `Stamina`, `Dirtiness`, `Poison`, `Cold`, `Overheating`, `IsInjured`, `IsSick`) while preserving the normalized **`0.0..1.0`** scale, and updates skills via `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`.
-4. **`DialogueUiService` (`UI_Dialogue_C` / `UI_Reply_C`):** resolves the reply container as `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox` and intercepts custom top-option clicks via a Prefix hook on `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` (`SkipOriginal = true`) without shifting vanilla reply indices `0..N-1`.
+4. **`NpcService` (`BP_CharacterStatsComponent_C` / `BP_CharacterRelationsComponent_C` / `UI_Dialogue_C`):**
+   - `GetFromDialogue()` resolves the speaker via `PC_Player_C` → `PlayerCharacterReference` → `BP_RelationsComponent.InDialogueCharacter` (with 6 m `SpeakerName` fallback);
+   - reads `Name`/`Sex`/`Age`/`CurrentMood`/`TargetMood` from `BP_CharacterStatsComponent_C` and `Affection` (`IncreaseAffection` / `Decrease Affection`) from `BP_CharacterRelationsComponent_C`;
+   - `SetAffection()` and `SetMood()` automatically invoke `RefreshDialogueStats()` to update `UI_Dialogue_C.txt_Affection` and `txt_Mood` live.
+5. **`DialogueUiService` (`UI_Dialogue_C` / `UI_Reply_C`):** resolves the reply container as `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox` and intercepts custom top-option clicks via a Prefix hook on `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` (`SkipOriginal = true`) without shifting vanilla reply indices `0..N-1`.
+6. **`WorldEnvironmentService` (`BP_TimeManager_C.Time`):** `Time` / `ST_Time` is a 24-byte `StGameTime` struct `[Hour, Minute, Second, Season, Day, Year]`; `ResolveNearestSettlement()` checks player buildings (`BP_MasterBuild_C` + `BP_VillageManager_C`), live settlement markers, and Valley/Oxbow coordinate tables.
 
 ```csharp
 using Longhouse.Game;

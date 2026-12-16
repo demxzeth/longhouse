@@ -56,6 +56,56 @@ public interface INpcNavigationService
 /// </summary>
 public sealed class NpcNavigationService : INpcNavigationService
 {
+    private readonly record struct SettlementLandmark(
+        string MapKey,
+        string CanonicalName,
+        string RussianAlias,
+        GameVector3 Coordinates);
+
+    private static readonly SettlementLandmark[] KnownSettlements =
+    [
+        // Valley
+        new("Valley", "Gostovia", "Гостовия", new GameVector3(20000f, 15000f, 0f)),
+        new("Valley", "Borowo", "Борово", new GameVector3(-18000f, 45000f, 0f)),
+        new("Valley", "Baranica", "Бараница", new GameVector3(-45000f, 95000f, 0f)),
+        new("Valley", "Tutki", "Тутки", new GameVector3(-65000f, 50000f, 0f)),
+        new("Valley", "Rolnica", "Рольница", new GameVector3(-125000f, 75000f, 0f)),
+        new("Valley", "Denica", "Деница", new GameVector3(-75000f, -10000f, 0f)),
+        new("Valley", "Lesnica", "Лесница", new GameVector3(-145000f, -55000f, 0f)),
+        new("Valley", "Jezerica", "Езерица", new GameVector3(-65000f, -110000f, 0f)),
+        new("Valley", "Hornica", "Горница", new GameVector3(75000f, -95000f, 0f)),
+        new("Valley", "Branica", "Браница", new GameVector3(-55000f, 115000f, 0f)),
+        // Oxbow
+        new("Oxbow", "Piastovia", "Пястовия", new GameVector3(0f, 0f, 0f)),
+        new("Oxbow", "Klonica", "Клоница", new GameVector3(-75000f, 65000f, 0f)),
+        new("Oxbow", "Ostoya", "Остоя", new GameVector3(65000f, -65000f, 0f)),
+        new("Oxbow", "Skauki", "Скауки", new GameVector3(-65000f, -65000f, 0f))
+    ];
+
+    private static readonly string[] LandmarkClassNames =
+    [
+        "BP_Tavern_C",
+        "BP_Campfire_C",
+        "BP_Well_C",
+        "BP_Marker_C",
+        "BP_Tavern",
+        "BP_Campfire",
+        "BP_Well",
+        "BP_Marker"
+    ];
+
+    private readonly INpcService? _npcService;
+
+    public NpcNavigationService()
+        : this(null, null)
+    {
+    }
+
+    public NpcNavigationService(IWorldEnvironmentService? worldEnv = null, INpcService? npcService = null)
+    {
+        _ = worldEnv;
+        _npcService = npcService;
+    }
     public bool PauseRoutineAi(nint npcActorPtr)
     {
         if (!NativeHostBridge.IsInitialized || npcActorPtr == 0)
@@ -235,15 +285,283 @@ public sealed class NpcNavigationService : INpcNavigationService
         }
 
         string needle = nameOrQuery.Trim();
+
+        // 1. Live player village buildings (BP_MasterBuild_C)
         foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
         {
-            string bName = building.TryGetStringProperty("BuildingName", out var bn) && !string.IsNullOrEmpty(bn)
-                ? bn
-                : building.GetName();
+            string bName = GetBuildingDisplayName(building);
             if (bName.Contains(needle, StringComparison.OrdinalIgnoreCase))
             {
                 return GameObjectResolver.GetActorLocation(building);
             }
+        }
+
+        // 2. Known Valley & Oxbow settlement coordinates (EN + RU)
+        if (TryGetKnownSettlementCoordinates(needle, DetectActiveMapHint(), out var settlementCoords))
+        {
+            return settlementCoords;
+        }
+
+        // 3. Live landmark actors (specific landmark classes, then general Actor query)
+        var landmarkPos = FindLiveLandmarkLocation(needle);
+        if (landmarkPos.HasValue)
+        {
+            return landmarkPos;
+        }
+
+        // 4. Live NPCs (BP_NPC_C), ignoring raw uninitialized actor names
+        foreach (var npc in GameObjectResolver.FindLiveInstances(GameObjectResolver.NpcBaseClassName))
+        {
+            string? npcDisplayName = ResolveNpcDisplayName(npc);
+            if (npcDisplayName != null &&
+                !GameObjectResolver.IsRawUninitializedNpcName(npcDisplayName) &&
+                npcDisplayName.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            {
+                return GameObjectResolver.GetActorLocation(npc);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves a Valley or Oxbow settlement name (English or Russian) to approximate world-space coordinates.
+    /// </summary>
+    public static bool TryGetKnownSettlementCoordinates(
+        string nameOrQuery,
+        string? activeMapHint,
+        out GameVector3 coordinates)
+    {
+        coordinates = default;
+        if (string.IsNullOrWhiteSpace(nameOrQuery))
+        {
+            return false;
+        }
+
+        string needle = nameOrQuery.Trim();
+        string? normalizedMap = NormalizeMapHint(activeMapHint);
+
+        // Exact match first (preferring active map if specified)
+        if (TryMatchSettlement(needle, normalizedMap, exactOnly: true, out coordinates))
+        {
+            return true;
+        }
+
+        // Partial substring match
+        if (TryMatchSettlement(needle, normalizedMap, exactOnly: false, out coordinates))
+        {
+            return true;
+        }
+
+        // If a map hint filtered out a valid settlement name from the other map, allow fallback if exact match exists
+        if (normalizedMap != null && TryMatchSettlement(needle, mapFilter: null, exactOnly: true, out coordinates))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryMatchSettlement(
+        string needle,
+        string? mapFilter,
+        bool exactOnly,
+        out GameVector3 coordinates)
+    {
+        for (int i = 0; i < KnownSettlements.Length; i++)
+        {
+            ref readonly var entry = ref KnownSettlements[i];
+            if (mapFilter != null && !string.Equals(entry.MapKey, mapFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool matched = exactOnly
+                ? string.Equals(entry.CanonicalName, needle, StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(entry.RussianAlias, needle, StringComparison.OrdinalIgnoreCase)
+                : entry.CanonicalName.Contains(needle, StringComparison.OrdinalIgnoreCase) ||
+                  entry.RussianAlias.Contains(needle, StringComparison.OrdinalIgnoreCase);
+
+            if (matched)
+            {
+                coordinates = entry.Coordinates;
+                return true;
+            }
+        }
+
+        coordinates = default;
+        return false;
+    }
+
+    private static string? NormalizeMapHint(string? activeMapHint)
+    {
+        if (string.IsNullOrWhiteSpace(activeMapHint))
+        {
+            return null;
+        }
+
+        if (activeMapHint.Contains("Oxbow", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Oxbow";
+        }
+
+        if (activeMapHint.Contains("Valley", StringComparison.OrdinalIgnoreCase) ||
+            activeMapHint.Contains("Map_Gameplay", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Valley";
+        }
+
+        return null;
+    }
+
+    private static string? DetectActiveMapHint()
+    {
+        string? giName = GameObjectResolver.FindGameInstance()?.GetFullName();
+        if (NormalizeMapHint(giName) != null)
+        {
+            return giName;
+        }
+
+        string? gmName = GameObjectResolver.FindGameMode()?.GetFullName();
+        if (NormalizeMapHint(gmName) != null)
+        {
+            return gmName;
+        }
+
+        string? tmName = GameObjectResolver.FindTimeManager()?.GetFullName();
+        return NormalizeMapHint(tmName) != null ? tmName : null;
+    }
+
+    private static string GetBuildingDisplayName(UObject building)
+    {
+        if (building.TryGetStringProperty("BuildingName", out var bn) && !string.IsNullOrWhiteSpace(bn))
+        {
+            return bn;
+        }
+
+        if (building.TryGetStringProperty("Name", out var n) && !string.IsNullOrWhiteSpace(n))
+        {
+            return n;
+        }
+
+        return building.GetName();
+    }
+
+    private static GameVector3? FindLiveLandmarkLocation(string needle)
+    {
+        var keywords = ExpandLandmarkKeywords(needle);
+
+        for (int c = 0; c < LandmarkClassNames.Length; c++)
+        {
+            var instances = GameObjectResolver.FindLiveInstances(LandmarkClassNames[c]);
+            for (int i = 0; i < instances.Count; i++)
+            {
+                var actor = instances[i];
+                if (ActorMatchesKeywords(actor, keywords) &&
+                    UWorldQuery.TryGetActorLocation(actor, out var loc))
+                {
+                    return GameObjectResolver.FromFVector(loc);
+                }
+            }
+        }
+
+        var allActors = UWorldQuery.FindLiveInstances("Actor", persistentLevelOnly: true, maxObjects: 4096);
+        for (int i = 0; i < allActors.Count; i++)
+        {
+            var actor = allActors[i];
+            if (!actor.IsValid || GameObjectResolver.IsInitPawn(actor))
+            {
+                continue;
+            }
+
+            string actorName = actor.GetName();
+            if (actorName.StartsWith("Default__", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (ActorMatchesKeywords(actor, keywords) &&
+                UWorldQuery.TryGetActorLocation(actor, out var loc))
+            {
+                return GameObjectResolver.FromFVector(loc);
+            }
+        }
+
+        return null;
+    }
+
+    private static string[] ExpandLandmarkKeywords(string needle)
+    {
+        var list = new List<string>(2) { needle };
+
+        if (needle.Contains("Inn", StringComparison.OrdinalIgnoreCase) ||
+            needle.Contains("Таверна", StringComparison.OrdinalIgnoreCase) ||
+            needle.Contains("Корчма", StringComparison.OrdinalIgnoreCase))
+        {
+            list.Add("Tavern");
+        }
+        else if (needle.Contains("Костер", StringComparison.OrdinalIgnoreCase) ||
+                 needle.Contains("Костёр", StringComparison.OrdinalIgnoreCase))
+        {
+            list.Add("Campfire");
+        }
+        else if (needle.Contains("Колодец", StringComparison.OrdinalIgnoreCase))
+        {
+            list.Add("Well");
+        }
+
+        return list.ToArray();
+    }
+
+    private static bool ActorMatchesKeywords(UObject actor, string[] keywords)
+    {
+        string actorName = actor.GetName();
+        string? className = actor.GetClass()?.GetName();
+        actor.TryGetStringProperty("Name", out string propName);
+        actor.TryGetStringProperty("DisplayName", out string displayName);
+
+        for (int i = 0; i < keywords.Length; i++)
+        {
+            string kw = keywords[i];
+            if ((!string.IsNullOrEmpty(actorName) && actorName.Contains(kw, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(className) && className.Contains(kw, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(propName) && propName.Contains(kw, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(displayName) && displayName.Contains(kw, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private string? ResolveNpcDisplayName(UObject npc)
+    {
+        if (_npcService != null)
+        {
+            var snap = _npcService.GetFromActor(npc.Address);
+            if (snap != null && !string.IsNullOrWhiteSpace(snap.DisplayName))
+            {
+                return snap.DisplayName;
+            }
+        }
+
+        var statsComp = GameObjectResolver.GetStatsComponent(npc);
+        if (statsComp != null &&
+            statsComp.TryGetStringProperty("Name", out var statsName) &&
+            !string.IsNullOrWhiteSpace(statsName))
+        {
+            return statsName;
+        }
+
+        if (npc.TryGetStringProperty("NPCName", out var npcName) && !string.IsNullOrWhiteSpace(npcName))
+        {
+            return npcName;
+        }
+
+        if (npc.TryGetStringProperty("DisplayName", out var displayName) && !string.IsNullOrWhiteSpace(displayName))
+        {
+            return displayName;
         }
 
         return null;

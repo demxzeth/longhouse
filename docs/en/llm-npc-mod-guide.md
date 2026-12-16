@@ -1,6 +1,6 @@
 # Building an LLM / AI NPC Dialogue Mod for Medieval Dynasty
 
-This guide shows how to build a complete **LLM-powered dynamic NPC dialogue mod** for **Medieval Dynasty** (UE 4.27) using **Longhouse** (`Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, `Longhouse.UE5`).
+This guide shows how to build a complete **LLM-powered dynamic NPC dialogue mod** for **Medieval Dynasty** (UE 4.27) using **Longhouse** (`Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, `Longhouse.UE5`, and the 14 `Longhouse.Game` domain services).
 
 ---
 
@@ -352,3 +352,16 @@ public sealed class LlmNpcModEntry : ModBase
 3. **Timeouts & Fallback:** Use `CancellationTokenSource` (`10–15s`) and provide a lore-friendly fallback string so the UI never hangs if Ollama/OpenAI is offline.
 4. **Re-entrancy:** Guard `MouseSelectReply` with `Interlocked.CompareExchange` so rapid clicks don't stack concurrent requests.
 5. **TTS & Facial Animation Extension Points:** After `SetNPCText`, you can hook or trigger `UpdateMood`, `SetAffectionText`, `PlaySoundAndAnimation`, or `PlayDialogueSound` on `UI_Dialogue_C` to synchronize voice synthesis or NPC reactions.
+
+---
+
+## 5. Using the `Longhouse.Game` Domain SDK in LLM Mods
+
+Instead of manually wiring raw UE 4.27 property lookups, mods can rely on the null-safe **`Longhouse.Game`** SDK (**14** services) and **`ISaveSessionService`** (`Longhouse.Butter`):
+
+- **Speaker Resolution & Persistent IDs (`INpcService`):** `GetFromDialogue(dialoguePtr)` resolves the speaker via `PC_Player_C` → `BP_RelationsComponent.InDialogueCharacter` (with a 6 m `SpeakerName` fallback), reads `Name`/`Sex`/`Age`/`CurrentMood`/`TargetMood` from `BP_CharacterStatsComponent_C` and `Affection` from `BP_CharacterRelationsComponent_C`, auto-fills `VillageName`, and provides a save-stable `PersistentNpcId`. `SetAffection()` and `SetMood()` automatically call `RefreshDialogueStats()` so `UI_Dialogue_C.txt_Affection` and `txt_Mood` update live.
+- **Custom Replies Without Index Shifting (`IDialogueUiService`):** `RegisterCustomTopOption(...)` injects buttons into `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox` without shifting vanilla reply indices `0..N-1`; `SetNpcReplyText()` updates the NPC response line.
+- **World, Settlement & Save Context (`IWorldEnvironmentService`, `IGameLifecycleService`, `ISaveSessionService`):** `GetDateTime()` (reads 24-byte `BP_TimeManager_C.Time` `StGameTime`) + `IGameLifecycleService.CurrentMinute`, `GetCurrentPlayerSettlement()` / `ResolveNearestSettlement()` (player village, Valley, and Oxbow), plus `ISaveSessionService` (`ActiveSaveSlotName`, `LastTouchedSaveFilePath`, `IsNewCampaignSession`) and `SaveLoadedEvent` / `SaveSavingEvent` (`SaveFilePath`, `IsQuickOrAutoSave`) / `NewCampaignStartedEvent` to scope NPC memory cleanly per campaign/save.
+- **Emotes, Navigation & NPC Inventory (`INpcAnimationService`, `INpcNavigationService`, `IInventoryService`, `INpcInventoryService`):** `PlayEmote()` / `PlayAnimMontageByName()` (session-cached `UAnimMontage` lookup + `Mesh.GetAnimInstance().Montage_Play` / `Montage_Stop`), `ResolveLandmarkOrBuilding()` (player `BP_MasterBuild_C` buildings, Valley/Oxbow EN/RU settlements, landmarks, and live NPCs), `GetPlayerWeightSummary()` / `GetPlayerEquippedItems()` / `TryTransferItemBetweenPlayerAndNpc()`, and `INpcInventoryService` (`HasInventoryComponent`, `GetNpcCoins`, `GetNpcItems`, `TryAddNpcItem`, `TryRemoveNpcItem` with 1:10 `Coin` scaling).
+
+See the [Modding API Reference](modding-api.md) and [v0.1.0 Live-Game Fixes & New APIs (RU)](../releases/v0.1.0-live-game-fixes-and-api.md) for full details.

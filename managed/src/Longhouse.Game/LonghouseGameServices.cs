@@ -16,6 +16,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
     public IPlayerService Player { get; }
     public IItemCatalogService ItemCatalog { get; }
     public IInventoryService Inventory { get; }
+    public INpcInventoryService NpcInventory { get; }
     public ITradeService Trade { get; }
     public INpcService Npc { get; }
     public INpcNavigationService NpcNavigation { get; }
@@ -31,6 +32,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
         IPlayerService player,
         IItemCatalogService itemCatalog,
         IInventoryService inventory,
+        INpcInventoryService npcInventory,
         ITradeService trade,
         INpcService npc,
         INpcNavigationService npcNavigation,
@@ -46,6 +48,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
         Player = player;
         ItemCatalog = itemCatalog;
         Inventory = inventory;
+        NpcInventory = npcInventory;
         Trade = trade;
         Npc = npc;
         NpcNavigation = npcNavigation;
@@ -77,7 +80,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
 }
 
 /// <summary>
-/// Registration entry point for wiring all 13 <c>Longhouse.Game</c> domain services into
+/// Registration entry point for wiring all 14 <c>Longhouse.Game</c> domain services into
 /// <see cref="SimpleServiceProvider"/> inside <c>Longhouse.Runtime</c>'s <c>Bootstrap.cs</c>.
 /// </summary>
 public static class LonghouseGameServices
@@ -103,10 +106,11 @@ public static class LonghouseGameServices
         var player = new PlayerService(eventBus, hooks, logger);
         var itemCatalog = new ItemCatalogService();
         var inventory = new InventoryService(player, itemCatalog);
+        var npcInventory = new NpcInventoryService(itemCatalog);
         var trade = new TradeService(eventBus, hooks, logger);
         var worldEnv = new WorldEnvironmentService(lifecycle);
         var npc = new NpcService(player, worldEnv, eventBus, hooks, logger);
-        var npcNav = new NpcNavigationService();
+        var npcNav = new NpcNavigationService(worldEnv, npc);
         var npcCombat = new NpcCombatSupportService(eventBus, hooks, logger);
         var npcAnim = new NpcAnimationService();
         var village = new VillageService();
@@ -117,6 +121,7 @@ public static class LonghouseGameServices
         services.Register<IPlayerService>(player);
         services.Register<IItemCatalogService>(itemCatalog);
         services.Register<IInventoryService>(inventory);
+        services.Register<INpcInventoryService>(npcInventory);
         services.Register<ITradeService>(trade);
         services.Register<INpcService>(npc);
         services.Register<INpcNavigationService>(npcNav);
@@ -142,6 +147,7 @@ public static class LonghouseGameServices
             player,
             itemCatalog,
             inventory,
+            npcInventory,
             trade,
             npc,
             npcNav,

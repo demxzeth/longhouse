@@ -43,20 +43,177 @@ public interface INpcAnimationService
 /// </summary>
 public sealed class NpcAnimationService : INpcAnimationService
 {
-    private static readonly IReadOnlyDictionary<NpcEmoteKind, string> EmoteMontageMap =
-        new Dictionary<NpcEmoteKind, string>
+    private readonly record struct CachedMontage(nint Address, string Name, string FullName);
+
+    private static readonly IReadOnlyDictionary<NpcEmoteKind, string[]> EmoteMontageMap =
+        new Dictionary<NpcEmoteKind, string[]>
         {
-            [NpcEmoteKind.Wave] = "AM_NPC_Wave",
-            [NpcEmoteKind.Nod] = "AM_NPC_Nod",
-            [NpcEmoteKind.ShakeHead] = "AM_NPC_ShakeHead",
-            [NpcEmoteKind.Cheer] = "AM_NPC_Cheer",
-            [NpcEmoteKind.Laugh] = "AM_NPC_Laugh",
-            [NpcEmoteKind.Shrug] = "AM_NPC_Shrug",
-            [NpcEmoteKind.Point] = "AM_NPC_Point",
-            [NpcEmoteKind.Bow] = "AM_NPC_Bow",
-            [NpcEmoteKind.Sit] = "AM_NPC_Sit",
-            [NpcEmoteKind.Clap] = "AM_NPC_Clap"
+            [NpcEmoteKind.Wave] = ["AM_NPC_Wave", "Wave", "Greet", "Hello"],
+            [NpcEmoteKind.Nod] = ["AM_NPC_Nod", "Nod", "Agree", "Yes"],
+            [NpcEmoteKind.ShakeHead] = ["AM_NPC_ShakeHead", "Shake", "Disagree", "No"],
+            [NpcEmoteKind.Cheer] = ["AM_NPC_Cheer", "Cheer", "Celebrate", "Happy"],
+            [NpcEmoteKind.Laugh] = ["AM_NPC_Laugh", "Laugh", "Chuckle"],
+            [NpcEmoteKind.Shrug] = ["AM_NPC_Shrug", "Shrug"],
+            [NpcEmoteKind.Point] = ["AM_NPC_Point", "Point"],
+            [NpcEmoteKind.Bow] = ["AM_NPC_Bow", "Bow"],
+            [NpcEmoteKind.Sit] = ["AM_NPC_Sit", "Sit"],
+            [NpcEmoteKind.Clap] = ["AM_NPC_Clap", "Clap", "Applaud"]
         };
+
+    private readonly object _cacheLock = new();
+    private readonly List<CachedMontage> _montageCache = new();
+
+    /// <summary>
+    /// Selects the best matching montage name from <paramref name="availableNames"/> for the ranked
+    /// <paramref name="candidates"/> (exact name match -&gt; ends-with match -&gt; case-insensitive substring match,
+    /// preferring NPC/dialogue/emote montages when multiple candidates match).
+    /// </summary>
+    public static string? FindBestMontageMatch(IEnumerable<string> availableNames, IReadOnlyList<string> candidates)
+    {
+        if (availableNames == null || candidates == null || candidates.Count == 0)
+        {
+            return null;
+        }
+
+        var names = new List<string>();
+        foreach (string raw in availableNames)
+        {
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                names.Add(raw);
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            return null;
+        }
+
+        var cleanCandidates = new List<string>(candidates.Count);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(candidates[i]))
+            {
+                cleanCandidates.Add(candidates[i].Trim());
+            }
+        }
+
+        if (cleanCandidates.Count == 0)
+        {
+            return null;
+        }
+
+        // 1. Exact match (ranked by candidate order)
+        for (int c = 0; c < cleanCandidates.Count; c++)
+        {
+            string candidate = cleanCandidates[c];
+            for (int n = 0; n < names.Count; n++)
+            {
+                if (string.Equals(names[n], candidate, StringComparison.OrdinalIgnoreCase))
+                {
+                    return names[n];
+                }
+            }
+        }
+
+        // 2. Ends-with match (ranked by candidate order, then montage preference score)
+        for (int c = 0; c < cleanCandidates.Count; c++)
+        {
+            string candidate = cleanCandidates[c];
+            string? best = PickBestScoredMatch(
+                names,
+                candidate,
+                static (name, cand) => name.EndsWith(cand, StringComparison.OrdinalIgnoreCase));
+            if (best != null)
+            {
+                return best;
+            }
+        }
+
+        // 3. Case-insensitive substring match (ranked by candidate order, then montage preference score)
+        for (int c = 0; c < cleanCandidates.Count; c++)
+        {
+            string candidate = cleanCandidates[c];
+            string? best = PickBestScoredMatch(
+                names,
+                candidate,
+                static (name, cand) => name.Contains(cand, StringComparison.OrdinalIgnoreCase));
+            if (best != null)
+            {
+                return best;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? PickBestScoredMatch(
+        IReadOnlyList<string> names,
+        string candidate,
+        Func<string, string, bool> predicate)
+    {
+        string? best = null;
+        int bestScore = int.MinValue;
+
+        for (int i = 0; i < names.Count; i++)
+        {
+            string name = names[i];
+            if (!predicate(name, candidate))
+            {
+                continue;
+            }
+
+            int score = ScoreMontageName(name, candidate);
+            if (best == null ||
+                score > bestScore ||
+                (score == bestScore && (name.Length < best.Length ||
+                    (name.Length == best.Length && StringComparer.OrdinalIgnoreCase.Compare(name, best) < 0))))
+            {
+                best = name;
+                bestScore = score;
+            }
+        }
+
+        return best;
+    }
+
+    private static int ScoreMontageName(string name, string candidate)
+    {
+        int score = 0;
+        if (name.Contains("NPC", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 100;
+        }
+
+        if (name.Contains("Emote", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 60;
+        }
+
+        if (name.Contains("Dialogue", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Dialog", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 40;
+        }
+
+        if (name.Contains("AM_", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 30;
+        }
+
+        if (name.Contains("Montage", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 10;
+        }
+
+        if (name.Contains("Player", StringComparison.OrdinalIgnoreCase) &&
+            !candidate.Contains("Player", StringComparison.OrdinalIgnoreCase))
+        {
+            score -= 50;
+        }
+
+        return score;
+    }
 
     public bool IsUsingFurnitureOrWorkstation(nint npcActorPtr)
     {
@@ -99,12 +256,29 @@ public sealed class NpcAnimationService : INpcAnimationService
             return false;
         }
 
-        if (!EmoteMontageMap.TryGetValue(emote, out string? montageName))
+        if (!EmoteMontageMap.TryGetValue(emote, out string[]? candidates) || candidates.Length == 0)
         {
             return false;
         }
 
-        return PlayAnimMontageByName(npcActorPtr, montageName, 1.0f);
+        string? matched = FindBestMontageMatch(GetCachedMontageNames(forceRefresh: false), candidates);
+        if (PlayAnimMontageByName(npcActorPtr, matched ?? candidates[0], 1.0f))
+        {
+            return true;
+        }
+
+        // If the cache had stale names from a previous map and PlayAnimMontageByName refreshed it,
+        // re-run matching once against the refreshed catalog.
+        if (matched != null)
+        {
+            string? refreshedMatch = FindBestMontageMatch(GetCachedMontageNames(forceRefresh: false), candidates);
+            if (refreshedMatch != null && !string.Equals(refreshedMatch, matched, StringComparison.OrdinalIgnoreCase))
+            {
+                return PlayAnimMontageByName(npcActorPtr, refreshedMatch, 1.0f);
+            }
+        }
+
+        return false;
     }
 
     public bool PlayAnimMontageByName(nint npcActorPtr, string montageName, float playRate = 1.0f)
@@ -120,15 +294,14 @@ public sealed class NpcAnimationService : INpcAnimationService
             return false;
         }
 
-        var montage = UObject.Find(montageName.Trim());
+        string trimmed = montageName.Trim();
+        var montage = UObject.Find(trimmed);
         if (montage == null || !montage.IsValid)
         {
-            return false;
+            montage = ResolveMontageFromCache(trimmed);
         }
 
-        // Delegate to UFunctionCall-backed invocation via helper once bound; fallback to simple PlayAnimMontage.
-        var mesh = npc.GetObjectProperty("Mesh");
-        if (mesh == null || !mesh.IsValid)
+        if (montage == null || !montage.IsValid)
         {
             return false;
         }
@@ -149,12 +322,215 @@ public sealed class NpcAnimationService : INpcAnimationService
             return false;
         }
 
+        float clampedBlend = Math.Clamp(blendOutSeconds, 0f, 5f);
+        var animInstance = TryGetAnimInstance(npc);
+        if (animInstance != null && animInstance.IsValid)
+        {
+            using var stopCall = UFunctionCall.Create(animInstance, "Montage_Stop");
+            if (stopCall.IsValid)
+            {
+                stopCall.Set("InBlendOutTime", clampedBlend)
+                    .SetObject("Montage", 0);
+                if (stopCall.TryInvoke())
+                {
+                    return true;
+                }
+            }
+        }
+
         return npc.InvokeNoParams("StopAnimMontage")
             || npc.InvokeNoParams("StopActiveEmote");
     }
 
+    private IReadOnlyList<string> GetCachedMontageNames(bool forceRefresh)
+    {
+        lock (_cacheLock)
+        {
+            EnsureCachePopulatedLocked(forceRefresh);
+            var names = new List<string>(_montageCache.Count);
+            for (int i = 0; i < _montageCache.Count; i++)
+            {
+                string name = !string.IsNullOrWhiteSpace(_montageCache[i].Name)
+                    ? _montageCache[i].Name
+                    : _montageCache[i].FullName;
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    names.Add(name);
+                }
+            }
+
+            return names;
+        }
+    }
+
+    private UObject? ResolveMontageFromCache(string query)
+    {
+        var entry = FindCachedMontageEntry(query, forceRefresh: false);
+        if (entry == null)
+        {
+            return null;
+        }
+
+        var resolved = ValidateCachedEntry(entry.Value);
+        if (resolved != null && resolved.IsValid)
+        {
+            return resolved;
+        }
+
+        // Cached entry failed validation (e.g., across map/level reloads): invalidate and refresh once.
+        entry = FindCachedMontageEntry(query, forceRefresh: true);
+        if (entry == null)
+        {
+            return null;
+        }
+
+        resolved = ValidateCachedEntry(entry.Value);
+        return resolved != null && resolved.IsValid ? resolved : null;
+    }
+
+    private CachedMontage? FindCachedMontageEntry(string query, bool forceRefresh)
+    {
+        lock (_cacheLock)
+        {
+            EnsureCachePopulatedLocked(forceRefresh);
+            if (_montageCache.Count == 0)
+            {
+                return null;
+            }
+
+            var candidate = new[] { query };
+            var shortNames = new string[_montageCache.Count];
+            for (int i = 0; i < _montageCache.Count; i++)
+            {
+                shortNames[i] = _montageCache[i].Name;
+            }
+
+            string? matchedName = FindBestMontageMatch(shortNames, candidate);
+            if (matchedName != null)
+            {
+                for (int i = 0; i < _montageCache.Count; i++)
+                {
+                    if (string.Equals(_montageCache[i].Name, matchedName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return _montageCache[i];
+                    }
+                }
+            }
+
+            var fullNames = new string[_montageCache.Count];
+            for (int i = 0; i < _montageCache.Count; i++)
+            {
+                fullNames[i] = _montageCache[i].FullName;
+            }
+
+            string? matchedFull = FindBestMontageMatch(fullNames, candidate);
+            if (matchedFull != null)
+            {
+                for (int i = 0; i < _montageCache.Count; i++)
+                {
+                    if (string.Equals(_montageCache[i].FullName, matchedFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return _montageCache[i];
+                    }
+                }
+            }
+
+            return null;
+        }
+    }
+
+    private void EnsureCachePopulatedLocked(bool forceRefresh)
+    {
+        if (!forceRefresh && _montageCache.Count > 0)
+        {
+            return;
+        }
+
+        _montageCache.Clear();
+        var instances = UWorldQuery.FindLiveInstances("AnimMontage", persistentLevelOnly: false, maxObjects: 2048);
+        for (int i = 0; i < instances.Count; i++)
+        {
+            var inst = instances[i];
+            if (!inst.IsValid)
+            {
+                continue;
+            }
+
+            string name = inst.GetName();
+            string fullName = inst.GetFullName();
+            if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(fullName))
+            {
+                continue;
+            }
+
+            _montageCache.Add(new CachedMontage(inst.Address, name, fullName));
+        }
+    }
+
+    private static UObject? ValidateCachedEntry(CachedMontage entry)
+    {
+        if (entry.Address == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrEmpty(entry.FullName))
+        {
+            var live = UObject.Find(entry.FullName);
+            return live != null && live.IsValid ? live : null;
+        }
+
+        var obj = new UObject(entry.Address);
+        return obj.IsValid ? obj : null;
+    }
+
+    private static UObject? TryGetAnimInstance(UObject npc)
+    {
+        var mesh = npc.GetObjectProperty("Mesh");
+        if (mesh == null || !mesh.IsValid)
+        {
+            return null;
+        }
+
+        using (var getAnimCall = UFunctionCall.Create(mesh, "GetAnimInstance"))
+        {
+            if (getAnimCall.IsValid && getAnimCall.TryInvoke())
+            {
+                var animInstance = getAnimCall.GetObjectResult();
+                if (animInstance != null && animInstance.IsValid)
+                {
+                    return animInstance;
+                }
+            }
+        }
+
+        var fallback = mesh.GetObjectProperty("AnimScriptInstance");
+        return fallback != null && fallback.IsValid ? fallback : null;
+    }
+
     private static bool InvokePlayMontage(UObject npc, UObject montage, float playRate)
     {
+        var animInstance = TryGetAnimInstance(npc);
+        if (animInstance != null && animInstance.IsValid)
+        {
+            using var montageCall = UFunctionCall.Create(animInstance, "Montage_Play");
+            if (montageCall.IsValid)
+            {
+                montageCall.SetObject("MontageToPlay", montage)
+                    .Set("InPlayRate", playRate)
+                    .Set("InTimeToStartMontageAt", 0f)
+                    .Set("InTimeToStartMontage", 0f)
+                    .Set<byte>("bStopAllMontages", 1);
+                if (montageCall.TryInvoke())
+                {
+                    if (!montageCall.TryGetResult<float>(out float duration) || duration > 0f)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
         using var call = UFunctionCall.Create(npc, "PlayAnimMontage");
         if (!call.IsValid)
         {

@@ -1,6 +1,6 @@
 # Создание мода с LLM / AI-диалогами для NPC в Medieval Dynasty
 
-Это практическое руководство показывает, как создать полноценный мод с **динамическими диалогами NPC на базе LLM** для **Medieval Dynasty** (UE 4.27) с помощью **Longhouse** (`Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, `Longhouse.UE5`).
+Это практическое руководство показывает, как создать полноценный мод с **динамическими диалогами NPC на базе LLM** для **Medieval Dynasty** (UE 4.27) с помощью **Longhouse** (`Longhouse.Core`, `Longhouse.Patching`, `Longhouse.Butter`, `Longhouse.UE5` и 14 доменных сервисов `Longhouse.Game`).
 
 ---
 
@@ -352,3 +352,16 @@ public sealed class LlmNpcModEntry : ModBase
 3. **Таймауты и запасной ответ:** Всегда используйте `CancellationTokenSource` (`10–15` секунд) и атмосферный fallback-текст, чтобы интерфейс не зависал при недоступности Ollama/API.
 4. **Защита от реентерабельности:** Используйте `Interlocked.CompareExchange`, чтобы быстрые повторные клики не порождали параллельные запросы.
 5. **Точки расширения для TTS и анимаций:** После `SetNPCText` можно вызывать или перехватывать `UpdateMood`, `SetAffectionText`, `PlaySoundAndAnimation` и `PlayDialogueSound` на `UI_Dialogue_C` для синтеза речи и лицевой анимации NPC.
+
+---
+
+## 5. Использование доменного SDK `Longhouse.Game` в LLM-модах
+
+Вместо ручного чтения сырых свойств UE 4.27 мод может использовать готовые null-safe сервисы **`Longhouse.Game`** (14 сервисов) и **`ISaveSessionService`** (`Longhouse.Butter`):
+
+- **Определение собеседника и стабильный ID (`INpcService`):** `GetFromDialogue(dialoguePtr)` разрешает NPC через `PC_Player_C` → `BP_RelationsComponent.InDialogueCharacter` (с fallback по `SpeakerName` в радиусе 6 м), читает `Name`/`Sex`/`Age`/`CurrentMood`/`TargetMood` из `BP_CharacterStatsComponent_C` и `Affection` из `BP_CharacterRelationsComponent_C`, автозаполняет `VillageName` и возвращает стабильный `PersistentNpcId`. Методы `SetAffection()` и `SetMood()` автоматически вызывают `RefreshDialogueStats()` для обновления `txt_Affection` и `txt_Mood` в открытом `UI_Dialogue_C`.
+- **Кастомные реплики без сдвига индексов (`IDialogueUiService`):** `RegisterCustomTopOption(...)` добавляет кнопки в `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox` и перехватывает клики без смещения ванильных ответов `0..N-1`; `SetNpcReplyText()` обновляет текст ответа NPC.
+- **Контекст мира и поселений (`IWorldEnvironmentService`, `IGameLifecycleService`, `ISaveSessionService`):** `GetDateTime()` (24-байтовая структура `StGameTime` на `BP_TimeManager_C.Time`) + `IGameLifecycleService.CurrentMinute`, `GetCurrentPlayerSettlement()` / `ResolveNearestSettlement()` (деревня игрока, Valley и Oxbow), а также `ISaveSessionService` (`ActiveSaveSlotName`, `LastTouchedSaveFilePath`, `IsNewCampaignSession`) и события `SaveLoadedEvent` / `SaveSavingEvent` (`SaveFilePath`, `IsQuickOrAutoSave`) / `NewCampaignStartedEvent` для привязки памяти NPC к конкретному сохранению.
+- **Эмоции, навигация и инвентарь NPC (`INpcAnimationService`, `INpcNavigationService`, `IInventoryService`, `INpcInventoryService`):** `PlayEmote()` / `PlayAnimMontageByName()` (сессионно-кэшируемый каталог `UAnimMontage` + `Mesh.GetAnimInstance().Montage_Play` / `Montage_Stop`), `ResolveLandmarkOrBuilding()` (здания игрока `BP_MasterBuild_C`, поселения Valley/Oxbow EN/RU, ориентиры, живые NPC), `GetPlayerWeightSummary()` / `GetPlayerEquippedItems()` / `TryTransferItemBetweenPlayerAndNpc()` и `INpcInventoryService` (`HasInventoryComponent`, `GetNpcCoins`, `GetNpcItems`, `TryAddNpcItem`, `TryRemoveNpcItem` с масштабом монет `1:10`).
+
+Подробнее см. [Справочник Modding API](modding-api.md) и [Исправления для живой игры и новые API (v0.1.0)](../releases/v0.1.0-live-game-fixes-and-api.md).

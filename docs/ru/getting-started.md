@@ -33,6 +33,7 @@
     │   ├── Longhouse.Interop.dll
     │   ├── Longhouse.Patching.dll
     │   ├── Longhouse.Butter.dll
+    │   ├── Longhouse.Game.dll
     │   └── Longhouse.UE5.dll
     └── Logs\
         └── longhouse_native.log                # Создаётся при запуске игры
@@ -82,6 +83,10 @@ powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration
     </Reference>
     <Reference Include="Longhouse.UE5">
       <HintPath>path\to\Longhouse\Runtime\Longhouse.UE5.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.Game">
+      <HintPath>path\to\Longhouse\Runtime\Longhouse.Game.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
@@ -190,5 +195,7 @@ dotnet build -c Release
 ---
 
 ## Что дальше?
-- [Справочник Modding API](modding-api.md) — `IMod`, `EventBus`, `[UFunctionHook]`, `IModSettingsService` и рефлексия UE 4.27.
+- [Справочник Modding API](modding-api.md) — `IMod`, `EventBus`, `ISaveSessionService`, `IGameLifecycleService` (`CurrentMinute`, `NewCampaignStartedEvent`, обогащённые `SaveLoadedEvent` / `SaveSavingEvent`), `[UFunctionHook]`, `IModSettingsService`, рефлексия UE 4.27 и **14** доменных сервисов `Longhouse.Game` (включая `INpcInventoryService`).
+- [Создание мода с LLM / AI-диалогами NPC](llm-npc-mod-guide.md) — пошаговый гайд для `UI_Dialogue_C` и `Longhouse.Game`.
 - [Архитектура UMG-меню модов](../modding/umg-mod-menu.md) — подробности интеграции с ванильным UI Medieval Dynasty.
+- [Исправления для живой игры и новые API (v0.1.0)](../releases/v0.1.0-live-game-fixes-and-api.md) — сводка фиксов и новых API для `v0.1.0`.

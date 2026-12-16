@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Longhouse.Butter;
@@ -83,6 +84,9 @@ public interface INpcService
 
     /// <summary>Recruits the target NPC into the player's village.</summary>
     bool RecruitToPlayerVillage(nint npcActorPtr);
+
+    /// <summary>Refreshes <c>txt_Affection</c> and <c>txt_Mood</c> on an open <c>UI_Dialogue_C</c> widget.</summary>
+    bool RefreshDialogueStats(nint dialogueWidgetPtr, nint npcActorPtr);
 }
 
 /// <summary>
@@ -145,9 +149,51 @@ public sealed class NpcService : INpcService, IDisposable
     public string ComputePersistentNpcId(string displayName, NpcGender gender, int birthYear)
         => ComputeStablePersistentId(displayName, gender, birthYear);
 
+    public static bool IsRawUninitializedNpcName(string? name)
+        => GameObjectResolver.IsRawUninitializedNpcName(name);
+
     public NpcSnapshot? GetFromDialogue(nint dialogueWidgetPtr)
     {
-        if (!NativeHostBridge.IsInitialized || dialogueWidgetPtr == 0)
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        // Primary path: inspect player controller -> PlayerCharacterReference -> RelationsComponent -> InDialogueCharacter
+        // as well as PC_Player_C's RelationsComponent (InDialogueCharacter, BaseCharacterReference, PlayersInDialogue).
+        var pc = GameObjectResolver.FindPlayerController();
+        if (pc != null && pc.IsValid)
+        {
+            var playerRef = pc.GetObjectProperty("PlayerCharacterReference")
+                ?? pc.GetObjectProperty("AcknowledgedPawn")
+                ?? pc.GetObjectProperty("Pawn");
+            nint playerAddr = playerRef != null && playerRef.IsValid ? playerRef.Address : 0;
+
+            if (playerRef != null && playerRef.IsValid && !GameObjectResolver.IsInitPawn(playerRef))
+            {
+                var playerRel = GameObjectResolver.GetRelationsComponent(playerRef);
+                var snap = TryResolveDialogueNpcFromRelations(playerRel, playerAddr);
+                if (snap != null)
+                {
+                    return snap;
+                }
+            }
+
+            var pcRel = GameObjectResolver.GetRelationsComponent(pc);
+            var pcRelSnap = TryResolveDialogueNpcFromRelations(pcRel, playerAddr);
+            if (pcRelSnap != null)
+            {
+                return pcRelSnap;
+            }
+
+            var pcDirectSnap = TryResolveDialogueNpcFromRelations(pc, playerAddr);
+            if (pcDirectSnap != null)
+            {
+                return pcDirectSnap;
+            }
+        }
+
+        if (dialogueWidgetPtr == 0)
         {
             return null;
         }
@@ -158,12 +204,45 @@ public sealed class NpcService : INpcService, IDisposable
             return null;
         }
 
+        // Secondary path: legacy widget object references
         var npcActor = dialogue.GetObjectProperty("NPCReference")
             ?? dialogue.GetObjectProperty("TalkTarget")
             ?? dialogue.GetObjectProperty("NPCRef");
         if (npcActor != null && npcActor.IsValid)
         {
-            return GetFromActor(npcActor.Address);
+            var snap = GetFromActor(npcActor.Address);
+            if (snap != null)
+            {
+                return snap;
+            }
+        }
+
+        // Fallback path: read SpeakerName from UI_Dialogue_C and match nearest live BP_NPC_C within 600 cm (6m)
+        string? speakerName = dialogue.GetObjectProperty("SpeakerName")?.GetWidgetText();
+        if (string.IsNullOrWhiteSpace(speakerName)
+            && dialogue.TryGetStringProperty("SpeakerName", out var speakerProp))
+        {
+            speakerName = speakerProp;
+        }
+
+        if (!string.IsNullOrWhiteSpace(speakerName))
+        {
+            string trimmedSpeaker = speakerName.Trim();
+            var player = _playerService.GetPlayerCharacter() ?? GameObjectResolver.FindPlayerCharacter();
+            if (player != null && player.IsValid)
+            {
+                var nearby = UWorldQuery.FindActorsInRadius(player, 600f, GameObjectResolver.NpcBaseClassName);
+                foreach (var entry in nearby)
+                {
+                    var snap = GetFromActor(entry.Actor.Address);
+                    if (snap != null
+                        && !GameObjectResolver.IsRawUninitializedNpcName(snap.DisplayName)
+                        && string.Equals(snap.DisplayName.Trim(), trimmedSpeaker, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return snap;
+                    }
+                }
+            }
         }
 
         return null;
@@ -182,26 +261,30 @@ public sealed class NpcService : INpcService, IDisposable
             return null;
         }
 
-        string displayName = npc.TryGetStringProperty("NPCName", out var n) && !string.IsNullOrEmpty(n)
-            ? n
-            : (npc.TryGetStringProperty("DisplayName", out var dn) && !string.IsNullOrEmpty(dn) ? dn : npc.GetName());
+        var statsComp = GameObjectResolver.GetStatsComponent(npc);
+        var relComp = GameObjectResolver.GetRelationsComponent(npc);
 
-        NpcGender gender = ReadGender(npc);
-        int age = npc.TryGetProperty<int>("Age", out int a) ? Math.Max(0, a) : 25;
+        string displayName = ResolveNpcDisplayName(npc, statsComp);
+        NpcGender gender = ResolveNpcGender(npc, statsComp);
+        int age = ResolveNpcAge(npc, statsComp);
         int currentYear = _worldEnv.GetDateTime().Year;
         int birthYear = npc.TryGetProperty<int>("BirthYear", out int by) && by != 0
             ? by
-            : currentYear - age;
+            : (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<int>("BirthYear", out int cby) && cby != 0
+                ? cby
+                : currentYear - age);
 
-        int affection = npc.TryGetProperty<int>("Affection", out int aff) ? aff : 0;
-        int mood = npc.TryGetProperty<int>("Mood", out int m) ? m : 0;
+        int affection = ResolveNpcAffection(npc, relComp);
+        int mood = ResolveNpcMood(npc, statsComp);
         string role = npc.TryGetStringProperty("ProfessionName", out var prof) && !string.IsNullOrEmpty(prof)
             ? prof
             : (npc.TryGetStringProperty("Role", out var r) ? r : "Villager");
-        string villageName = npc.TryGetStringProperty("VillageName", out var vn) ? vn : string.Empty;
-        bool isPlayerVillager = npc.TryGetProperty<byte>("bIsPlayerVillager", out byte pv) && pv != 0;
+        bool isPlayerVillager = (npc.TryGetProperty<byte>("bIsPlayerVillager", out byte pv) && pv != 0)
+            || (relComp != null && relComp.IsValid && relComp.TryGetProperty<byte>("bIsPlayerVillager", out byte rpv) && rpv != 0);
 
         var loc = GameObjectResolver.GetActorLocation(npc);
+        string villageName = ResolveNpcVillageName(npc, isPlayerVillager, loc);
+
         var skills = new Dictionary<PlayerSkillType, float>(6);
         foreach (var (skillType, propName) in NpcSkillProperties)
         {
@@ -233,10 +316,13 @@ public sealed class NpcService : INpcService, IDisposable
             return null;
         }
 
+        string targetId = persistentNpcId.Trim();
         foreach (var actor in GameObjectResolver.FindLiveInstances(GameObjectResolver.NpcBaseClassName))
         {
             var snap = GetFromActor(actor.Address);
-            if (snap != null && string.Equals(snap.PersistentNpcId, persistentNpcId.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (snap != null
+                && !GameObjectResolver.IsRawUninitializedNpcName(snap.DisplayName)
+                && string.Equals(snap.PersistentNpcId, targetId, StringComparison.OrdinalIgnoreCase))
             {
                 return snap;
             }
@@ -269,7 +355,7 @@ public sealed class NpcService : INpcService, IDisposable
         foreach (var entry in nearby)
         {
             var snap = GetFromActor(entry.Actor.Address);
-            if (snap != null)
+            if (snap != null && !GameObjectResolver.IsRawUninitializedNpcName(snap.DisplayName))
             {
                 results.Add(snap);
             }
@@ -291,7 +377,56 @@ public sealed class NpcService : INpcService, IDisposable
             return false;
         }
 
-        return npc.TrySetProperty("Affection", Math.Clamp(affection, 0, 100));
+        int clamped = Math.Clamp(affection, 0, 100);
+        var relComp = GameObjectResolver.GetRelationsComponent(npc);
+        bool updated = false;
+
+        if (relComp != null && relComp.IsValid)
+        {
+            int current = relComp.TryGetProperty<int>("Affection", out int cur) ? cur : 0;
+            int delta = clamped - current;
+            if (delta > 0)
+            {
+                using var call = UFunctionCall.Create(relComp, "IncreaseAffection");
+                if (call.IsValid)
+                {
+                    call.Set("Amount", delta)
+                        .Set("Value", delta)
+                        .Set("Delta", delta)
+                        .Set("Affection", delta);
+                    updated = call.TryInvoke();
+                }
+            }
+            else if (delta < 0)
+            {
+                int absDelta = -delta;
+                using var call = UFunctionCall.Create(relComp, "Decrease Affection");
+                if (call.IsValid)
+                {
+                    call.Set("Amount", absDelta)
+                        .Set("Value", absDelta)
+                        .Set("Delta", absDelta)
+                        .Set("Affection", absDelta);
+                    updated = call.TryInvoke();
+                }
+            }
+
+            if (relComp.TrySetProperty("Affection", clamped))
+            {
+                updated = true;
+            }
+        }
+        else
+        {
+            updated = npc.TrySetProperty("Affection", clamped);
+        }
+
+        if (updated)
+        {
+            RefreshDialogueStats(0, npcActorPtr);
+        }
+
+        return updated;
     }
 
     public bool SetMood(nint npcActorPtr, int mood)
@@ -307,7 +442,56 @@ public sealed class NpcService : INpcService, IDisposable
             return false;
         }
 
-        return npc.TrySetProperty("Mood", Math.Clamp(mood, -100, 100));
+        int clamped = Math.Clamp(mood, -100, 100);
+        var statsComp = GameObjectResolver.GetStatsComponent(npc);
+        bool updated;
+
+        if (statsComp != null && statsComp.IsValid)
+        {
+            float moodFloat = clamped;
+            bool currentSet = statsComp.TrySetProperty("CurrentMood", moodFloat);
+            bool targetSet = statsComp.TrySetProperty("TargetMood", moodFloat);
+            updated = currentSet || targetSet;
+        }
+        else
+        {
+            updated = npc.TrySetProperty("Mood", clamped);
+        }
+
+        if (updated)
+        {
+            RefreshDialogueStats(0, npcActorPtr);
+        }
+
+        return updated;
+    }
+
+    public bool RefreshDialogueStats(nint dialogueWidgetPtr, nint npcActorPtr)
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return false;
+        }
+
+        var dialogue = dialogueWidgetPtr != 0
+            ? new UObject(dialogueWidgetPtr)
+            : UWorldQuery.FindFirstLiveInstance("UI_Dialogue_C", persistentLevelOnly: false);
+        if (dialogue == null || !dialogue.IsValid)
+        {
+            return false;
+        }
+
+        var snap = npcActorPtr != 0
+            ? GetFromActor(npcActorPtr)
+            : GetFromDialogue(dialogue.Address);
+        if (snap == null)
+        {
+            return false;
+        }
+
+        bool affectionUpdated = TryUpdateDialogueStatText(dialogue, "txt_Affection", snap.Affection);
+        bool moodUpdated = TryUpdateDialogueStatText(dialogue, "txt_Mood", snap.Mood);
+        return affectionUpdated || moodUpdated;
     }
 
     public bool SetNpcSkillProgress(nint npcActorPtr, PlayerSkillType skill, float value)
@@ -357,6 +541,222 @@ public sealed class NpcService : INpcService, IDisposable
         ArgumentNullException.ThrowIfNull(evt);
         GiftGivenToNpc?.Invoke(evt);
         _eventBus?.Publish(evt);
+    }
+
+    private NpcSnapshot? TryResolveDialogueNpcFromRelations(UObject? source, nint playerAddr)
+    {
+        if (source == null || !source.IsValid)
+        {
+            return null;
+        }
+
+        string[] singleProps = { "InDialogueCharacter", "BaseCharacterReference" };
+        foreach (string prop in singleProps)
+        {
+            var candidate = source.GetObjectProperty(prop);
+            var snap = TryGetValidDialogueNpc(candidate, playerAddr);
+            if (snap != null)
+            {
+                return snap;
+            }
+        }
+
+        foreach (var entry in source.GetObjectArray("PlayersInDialogue"))
+        {
+            var snap = TryGetValidDialogueNpc(entry, playerAddr);
+            if (snap != null)
+            {
+                return snap;
+            }
+        }
+
+        return null;
+    }
+
+    private NpcSnapshot? TryGetValidDialogueNpc(UObject? candidate, nint playerAddr)
+    {
+        if (candidate == null || !candidate.IsValid)
+        {
+            return null;
+        }
+
+        if ((playerAddr != 0 && candidate.Address == playerAddr) || GameObjectResolver.IsInitPawn(candidate))
+        {
+            return null;
+        }
+
+        string? className = candidate.GetClass()?.GetName();
+        if (string.Equals(className, GameObjectResolver.PlayerCharacterClassName, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return GetFromActor(candidate.Address);
+    }
+
+    private static string ResolveNpcDisplayName(UObject npc, UObject? statsComp)
+    {
+        if (statsComp != null && statsComp.IsValid
+            && statsComp.TryGetStringProperty("Name", out var compName)
+            && !string.IsNullOrWhiteSpace(compName))
+        {
+            return compName.Trim();
+        }
+
+        if (npc.TryGetStringProperty("NPCName", out var npcName) && !string.IsNullOrWhiteSpace(npcName))
+        {
+            return npcName.Trim();
+        }
+
+        if (npc.TryGetStringProperty("DisplayName", out var displayName) && !string.IsNullOrWhiteSpace(displayName))
+        {
+            return displayName.Trim();
+        }
+
+        return npc.GetName();
+    }
+
+    private static NpcGender ResolveNpcGender(UObject npc, UObject? statsComp)
+    {
+        if (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<byte>("Sex", out byte sex))
+        {
+            if (sex == 0) return NpcGender.Male;
+            if (sex == 1) return NpcGender.Female;
+        }
+
+        return ReadGender(npc);
+    }
+
+    private static int ResolveNpcAge(UObject npc, UObject? statsComp)
+    {
+        if (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<int>("Age", out int compAge))
+        {
+            return Math.Max(0, compAge);
+        }
+
+        return npc.TryGetProperty<int>("Age", out int age) ? Math.Max(0, age) : 25;
+    }
+
+    private static int ResolveNpcAffection(UObject npc, UObject? relComp)
+    {
+        if (relComp != null && relComp.IsValid)
+        {
+            if (relComp.TryGetProperty<int>("Affection", out int relAffInt) && relAffInt > 0 && relAffInt <= 100)
+            {
+                return relAffInt;
+            }
+
+            using (var call = UFunctionCall.Create(relComp, "GetAffection"))
+            {
+                if (call.IsValid && call.TryInvoke())
+                {
+                    if (call.TryGetResult<int>(out int fnAffInt) && fnAffInt is >= 0 and <= 100)
+                    {
+                        return fnAffInt;
+                    }
+
+                    if (call.TryGetResult<float>(out float fnAffFloat)
+                        && !float.IsNaN(fnAffFloat)
+                        && fnAffFloat is >= 0f and <= 100f)
+                    {
+                        return (int)MathF.Round(fnAffFloat);
+                    }
+                }
+            }
+
+            if (relComp.TryGetProperty<float>("Affection", out float relAffFloat)
+                && !float.IsNaN(relAffFloat)
+                && relAffFloat is >= 0f and <= 100f)
+            {
+                return (int)MathF.Round(relAffFloat);
+            }
+
+            if (relComp.TryGetProperty<int>("Affection", out int relAffZero) && relAffZero == 0)
+            {
+                return 0;
+            }
+        }
+
+        return npc.TryGetProperty<int>("Affection", out int npcAff) ? Math.Clamp(npcAff, 0, 100) : 0;
+    }
+
+    private static int ResolveNpcMood(UObject npc, UObject? statsComp)
+    {
+        if (statsComp != null && statsComp.IsValid)
+        {
+            if (statsComp.TryGetProperty<float>("CurrentMood", out float currentMood)
+                && !float.IsNaN(currentMood)
+                && !float.IsInfinity(currentMood))
+            {
+                return Math.Clamp((int)MathF.Round(currentMood), -100, 100);
+            }
+
+            if (statsComp.TryGetProperty<float>("TargetMood", out float targetMood)
+                && !float.IsNaN(targetMood)
+                && !float.IsInfinity(targetMood))
+            {
+                return Math.Clamp((int)MathF.Round(targetMood), -100, 100);
+            }
+        }
+
+        return npc.TryGetProperty<int>("Mood", out int npcMood) ? Math.Clamp(npcMood, -100, 100) : 0;
+    }
+
+    private string ResolveNpcVillageName(UObject npc, bool isPlayerVillager, GameVector3 location)
+    {
+        if (npc.TryGetStringProperty("VillageName", out var vn) && !string.IsNullOrWhiteSpace(vn))
+        {
+            return vn.Trim();
+        }
+
+        if (isPlayerVillager)
+        {
+            var villageMgr = GameObjectResolver.FindVillageManager();
+            if (villageMgr != null && villageMgr.IsValid)
+            {
+                if (villageMgr.TryGetStringProperty("VillageName", out var pvn) && !string.IsNullOrWhiteSpace(pvn))
+                {
+                    return pvn.Trim();
+                }
+
+                if (villageMgr.TryGetStringProperty("TownName", out var ptn) && !string.IsNullOrWhiteSpace(ptn))
+                {
+                    return ptn.Trim();
+                }
+            }
+
+            return "Player Village";
+        }
+
+        return _worldEnv.ResolveNearestSettlement(location) ?? string.Empty;
+    }
+
+    private static bool TryUpdateDialogueStatText(UObject dialogue, string widgetPropName, int value)
+    {
+        var widget = dialogue.GetObjectProperty(widgetPropName);
+        if (widget == null || !widget.IsValid)
+        {
+            return false;
+        }
+
+        string? existing = widget.GetWidgetText();
+        string text = existing != null && existing.Contains('%')
+            ? $"{value.ToString(CultureInfo.InvariantCulture)}%"
+            : value.ToString(CultureInfo.InvariantCulture);
+
+        using (var call = UFunctionCall.Create(widget, "SetText"))
+        {
+            if (call.IsValid)
+            {
+                call.SetString("InText", text);
+                if (call.TryInvoke())
+                {
+                    return true;
+                }
+            }
+        }
+
+        return widget.InvokeWithFText("SetText", text);
     }
 
     private static NpcGender ReadGender(UObject npc)

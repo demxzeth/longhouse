@@ -11,6 +11,8 @@ internal static class GameObjectResolver
     public const string InitPawnClassName = "P_InitPawn_C";
     public const string PlayerCharacterClassName = "BP_PlayerCharacter_C";
     public const string PlayerControllerClassName = "PC_Player_C";
+    public const string GameModeClassName = "GM_MedievalDynasty_C";
+    public const string GameInstanceClassName = "GI_MedievalDynasty_C";
     public const string TimeManagerClassName = "BP_TimeManager_C";
     public const string WeatherManagerClassName = "BP_WeatherManager_C";
     public const string VillageManagerClassName = "BP_VillageManager_C";
@@ -70,6 +72,91 @@ internal static class GameObjectResolver
         }
 
         return null;
+    }
+
+    public static UObject? FindPlayerController()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        return FindFirstLiveInstance(PlayerControllerClassName)
+            ?? FindFirstLiveInstance("PlayerController");
+    }
+
+    public static UObject? FindGameMode()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        return FindFirstLiveInstance(GameModeClassName)
+            ?? UWorldQuery.FindFirstLiveInstance(GameModeClassName, persistentLevelOnly: false)
+            ?? FindFirstLiveInstance("GameModeBase");
+    }
+
+    public static UObject? FindGameInstance()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        return UWorldQuery.FindFirstLiveInstance(GameInstanceClassName, persistentLevelOnly: false)
+            ?? UWorldQuery.FindFirstLiveInstance("BP_GameInstance_C", persistentLevelOnly: false)
+            ?? UWorldQuery.FindFirstLiveInstance("GameInstance", persistentLevelOnly: false);
+    }
+
+    public static UObject? GetStatsComponent(UObject? actor)
+    {
+        if (actor == null || !actor.IsValid)
+        {
+            return null;
+        }
+
+        return actor.GetObjectProperty("BP_CharacterStatsComponent")
+            ?? actor.GetObjectProperty("CharacterStatsComponent")
+            ?? actor.GetObjectProperty("StatsComponent");
+    }
+
+    public static UObject? GetRelationsComponent(UObject? actor)
+    {
+        if (actor == null || !actor.IsValid)
+        {
+            return null;
+        }
+
+        return actor.GetObjectProperty("BP_NPC_RelationsComponent")
+            ?? actor.GetObjectProperty("BP_RelationsComponent")
+            ?? actor.GetObjectProperty("NPCRelationsComponent")
+            ?? actor.GetObjectProperty("RelationsComponent");
+    }
+
+    public static UObject? GetInventoryComponent(UObject? actor)
+    {
+        if (actor == null || !actor.IsValid)
+        {
+            return null;
+        }
+
+        return actor.GetObjectProperty("InventoryComponent")
+            ?? actor.GetObjectProperty("BP_InventoryComponent")
+            ?? actor.GetObjectProperty("Inventory");
+    }
+
+    public static bool IsRawUninitializedNpcName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return true;
+        }
+
+        string trimmed = name.Trim();
+        return trimmed.StartsWith("BP_NPC_C", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("BP_BaseCharacter_C", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Default__", StringComparison.OrdinalIgnoreCase);
     }
 
     public static UObject? FindTimeManager()

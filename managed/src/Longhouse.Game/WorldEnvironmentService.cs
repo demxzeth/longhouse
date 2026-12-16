@@ -72,7 +72,7 @@ public sealed record CrimeEvent(
     int FineCoins);
 
 /// <summary>
-/// Service for reading in-game date/time and weather state.
+/// Service for reading in-game date/time, weather state, and settlement resolution.
 /// </summary>
 public interface IWorldEnvironmentService
 {
@@ -81,6 +81,17 @@ public interface IWorldEnvironmentService
 
     /// <summary>Returns the current weather snapshot.</summary>
     WeatherSnapshot GetWeather();
+
+    /// <summary>
+    /// Resolves the nearest settlement (player village, live marker, or static Valley/Oxbow settlement)
+    /// within <paramref name="maxRadiusMeters"/> of <paramref name="worldLocation"/>.
+    /// </summary>
+    string? ResolveNearestSettlement(GameVector3 worldLocation, float maxRadiusMeters = 350f);
+
+    /// <summary>
+    /// Resolves the settlement nearest to the current player character's world location.
+    /// </summary>
+    string? GetCurrentPlayerSettlement();
 }
 
 /// <summary>
@@ -100,6 +111,37 @@ public interface ICrimeService
 /// </summary>
 public sealed class WorldEnvironmentService : IWorldEnvironmentService
 {
+    private readonly record struct SettlementEntry(string Name, string RussianAlias, GameVector3 Coordinates);
+
+    private static readonly SettlementEntry[] ValleySettlements =
+    {
+        new("Gostovia", "Гостовия", new GameVector3(20000f, 15000f, 0f)),
+        new("Borowo", "Борово", new GameVector3(-18000f, 45000f, 0f)),
+        new("Baranica", "Бараница", new GameVector3(-45000f, 95000f, 0f)),
+        new("Tutki", "Тутки", new GameVector3(-65000f, 50000f, 0f)),
+        new("Rolnica", "Рольница", new GameVector3(-125000f, 75000f, 0f)),
+        new("Denica", "Деница", new GameVector3(-75000f, -10000f, 0f)),
+        new("Lesnica", "Лесница", new GameVector3(-145000f, -55000f, 0f)),
+        new("Jezerica", "Езерица", new GameVector3(-65000f, -110000f, 0f)),
+        new("Hornica", "Горница", new GameVector3(75000f, -95000f, 0f)),
+        new("Branica", "Браница", new GameVector3(-55000f, 115000f, 0f))
+    };
+
+    private static readonly SettlementEntry[] OxbowSettlements =
+    {
+        new("Piastovia", "Пястовия", new GameVector3(0f, 0f, 0f)),
+        new("Klonica", "Клоница", new GameVector3(-75000f, 65000f, 0f)),
+        new("Ostoya", "Остоя", new GameVector3(65000f, -65000f, 0f)),
+        new("Skauki", "Скауки", new GameVector3(-65000f, -65000f, 0f))
+    };
+
+    private static readonly string[] LiveSettlementClassNames =
+    {
+        "BP_Village_C",
+        "BP_Settlement_C",
+        "BP_VillageMarker_C"
+    };
+
     private readonly IGameLifecycleService? _lifecycle;
 
     public WorldEnvironmentService(IGameLifecycleService? lifecycle = null)
@@ -114,30 +156,34 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService
             var timeMgr = GameObjectResolver.FindTimeManager();
             if (timeMgr != null && timeMgr.IsValid)
             {
+                if ((timeMgr.TryGetProperty("Time", out StGameTime st) || timeMgr.TryGetProperty("ST_Time", out st))
+                    && st.IsValid)
+                {
+                    return new GameDateTime(
+                        st.Year,
+                        (Season)Math.Clamp(st.Season, 0, 3),
+                        st.Day,
+                        st.Hour,
+                        st.Minute);
+                }
+
+                // Fallback to individual int properties ONLY if StGameTime read fails (never reinterpret Time as float).
                 int year = timeMgr.TryGetProperty<int>("Year", out int y) ? Math.Max(1, y) : (_lifecycle?.CurrentYear ?? 1);
                 int seasonRaw = timeMgr.TryGetProperty<int>("Season", out int s) ? s : (int)(_lifecycle?.CurrentSeason ?? Season.Spring);
                 int day = timeMgr.TryGetProperty<int>("Day", out int d) ? Math.Max(1, d) : (_lifecycle?.CurrentDay ?? 1);
-                int hour = timeMgr.TryGetProperty<int>("Hour", out int h) ? h : 8;
-                int minute = timeMgr.TryGetProperty<int>("Minute", out int m) ? m : 0;
+                int hour = timeMgr.TryGetProperty<int>("Hour", out int h) ? Math.Clamp(h, 0, 23) : (_lifecycle?.CurrentHour ?? 8);
+                int minute = timeMgr.TryGetProperty<int>("Minute", out int m) ? Math.Clamp(m, 0, 59) : (_lifecycle?.CurrentMinute ?? 0);
 
-                if (hour == 8 && minute == 0 && timeMgr.TryGetProperty<float>("Time", out float timeOfDay) && timeOfDay >= 0f)
-                {
-                    int totalMinutes = (int)MathF.Floor(timeOfDay * 60f);
-                    hour = (totalMinutes / 60) % 24;
-                    minute = totalMinutes % 60;
-                }
-
-                Season season = (Season)Math.Clamp(seasonRaw, 0, 3);
-                return new GameDateTime(year, season, day, Math.Clamp(hour, 0, 23), Math.Clamp(minute, 0, 59));
+                return new GameDateTime(year, (Season)Math.Clamp(seasonRaw, 0, 3), day, hour, minute);
             }
         }
 
         return new GameDateTime(
-            Year: _lifecycle?.CurrentYear ?? 1,
-            Season: _lifecycle?.CurrentSeason ?? Season.Spring,
-            Day: _lifecycle?.CurrentDay ?? 1,
-            Hour: 8,
-            Minute: 0);
+            _lifecycle?.CurrentYear ?? 1,
+            _lifecycle?.CurrentSeason ?? Season.Spring,
+            _lifecycle?.CurrentDay ?? 1,
+            _lifecycle?.CurrentHour ?? 8,
+            _lifecycle?.CurrentMinute ?? 0);
     }
 
     public WeatherSnapshot GetWeather()
@@ -158,6 +204,266 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService
         }
 
         return new WeatherSnapshot(WeatherKind.Clear, TemperatureCelsius: 16.0f, WindStrength: 0.1f, PrecipitationIntensity: 0.0f);
+    }
+
+    public string? ResolveNearestSettlement(GameVector3 worldLocation, float maxRadiusMeters = 350f)
+    {
+        if (maxRadiusMeters <= 0f || float.IsNaN(maxRadiusMeters) || float.IsInfinity(maxRadiusMeters))
+        {
+            return null;
+        }
+
+        if (NativeHostBridge.IsInitialized)
+        {
+            float maxRadiusCm = maxRadiusMeters * 100f;
+            float maxRadiusCmSq = maxRadiusCm * maxRadiusCm;
+
+            // 1) Check player village buildings (BP_MasterBuild_C)
+            foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
+            {
+                if (!UWorldQuery.TryGetActorLocation(building, out var bPos))
+                {
+                    continue;
+                }
+
+                float dx = worldLocation.X - bPos.X;
+                float dy = worldLocation.Y - bPos.Y;
+                if (dx * dx + dy * dy <= maxRadiusCmSq)
+                {
+                    return ReadPlayerVillageName();
+                }
+            }
+
+            // 2) Check any live settlement/village marker actors if present in world
+            string? nearestLiveName = null;
+            float bestLiveDistSq = maxRadiusCmSq;
+            foreach (string markerClass in LiveSettlementClassNames)
+            {
+                foreach (var marker in GameObjectResolver.FindLiveInstances(markerClass))
+                {
+                    if (!UWorldQuery.TryGetActorLocation(marker, out var mPos))
+                    {
+                        continue;
+                    }
+
+                    float dx = worldLocation.X - mPos.X;
+                    float dy = worldLocation.Y - mPos.Y;
+                    float distSq = dx * dx + dy * dy;
+                    if (distSq <= bestLiveDistSq && TryReadSettlementName(marker, out string markerName))
+                    {
+                        bestLiveDistSq = distSq;
+                        nearestLiveName = markerName;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(nearestLiveName))
+            {
+                return nearestLiveName;
+            }
+        }
+
+        // 3) Fall back to static Valley/Oxbow settlement coordinate lookup
+        return ResolveNearestSettlementFromCoordinates(worldLocation, DetectActiveMapName(), maxRadiusMeters);
+    }
+
+    public string? GetCurrentPlayerSettlement()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        var player = GameObjectResolver.FindPlayerCharacter();
+        if (player == null || !player.IsValid)
+        {
+            return null;
+        }
+
+        if (UWorldQuery.TryGetActorLocation(player, out var pos))
+        {
+            return ResolveNearestSettlement(new GameVector3(pos.X, pos.Y, pos.Z));
+        }
+
+        if (player.TryGetProperty<GameVector3>("Location", out var propLoc))
+        {
+            return ResolveNearestSettlement(propLoc);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Deterministically resolves the nearest named settlement on Valley or Oxbow within
+    /// <paramref name="maxRadiusMeters"/> (2D horizontal XY distance in UE4 centimeters).
+    /// </summary>
+    public static string? ResolveNearestSettlementFromCoordinates(
+        GameVector3 worldLocation,
+        string? activeMapHint,
+        float maxRadiusMeters)
+    {
+        if (maxRadiusMeters <= 0f || float.IsNaN(maxRadiusMeters) || float.IsInfinity(maxRadiusMeters))
+        {
+            return null;
+        }
+
+        var candidates = IsOxbowMap(activeMapHint) ? OxbowSettlements : ValleySettlements;
+        float maxRadiusCm = maxRadiusMeters * 100f;
+        float bestDistSq = maxRadiusCm * maxRadiusCm;
+        string? bestName = null;
+
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            var entry = candidates[i];
+            float dx = worldLocation.X - entry.Coordinates.X;
+            float dy = worldLocation.Y - entry.Coordinates.Y;
+            float distSq = dx * dx + dy * dy;
+            if (distSq <= bestDistSq)
+            {
+                bestDistSq = distSq;
+                bestName = entry.Name;
+            }
+        }
+
+        return bestName;
+    }
+
+    /// <summary>
+    /// Looks up settlement coordinates by English or Russian name/query, optionally scoped by <paramref name="activeMapHint"/>.
+    /// </summary>
+    public static bool TryGetSettlementCoordinates(
+        string nameOrQuery,
+        string? activeMapHint,
+        out GameVector3 coords)
+    {
+        coords = GameVector3.Zero;
+        if (string.IsNullOrWhiteSpace(nameOrQuery))
+        {
+            return false;
+        }
+
+        string query = nameOrQuery.Trim();
+
+        if (IsOxbowMap(activeMapHint))
+        {
+            return TryMatchSettlement(OxbowSettlements, query, out coords);
+        }
+
+        if (IsExplicitValleyMap(activeMapHint))
+        {
+            return TryMatchSettlement(ValleySettlements, query, out coords);
+        }
+
+        return TryMatchSettlement(ValleySettlements, query, out coords)
+            || TryMatchSettlement(OxbowSettlements, query, out coords);
+    }
+
+    private static bool TryMatchSettlement(SettlementEntry[] entries, string query, out GameVector3 coords)
+    {
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (string.Equals(entries[i].Name, query, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entries[i].RussianAlias, query, StringComparison.OrdinalIgnoreCase))
+            {
+                coords = entries[i].Coordinates;
+                return true;
+            }
+        }
+
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (query.Contains(entries[i].Name, StringComparison.OrdinalIgnoreCase)
+                || query.Contains(entries[i].RussianAlias, StringComparison.OrdinalIgnoreCase)
+                || (query.Length >= 3 && (entries[i].Name.StartsWith(query, StringComparison.OrdinalIgnoreCase)
+                                         || entries[i].RussianAlias.StartsWith(query, StringComparison.OrdinalIgnoreCase))))
+            {
+                coords = entries[i].Coordinates;
+                return true;
+            }
+        }
+
+        coords = GameVector3.Zero;
+        return false;
+    }
+
+    private static bool IsOxbowMap(string? mapHint)
+        => !string.IsNullOrWhiteSpace(mapHint)
+           && mapHint.Contains("Oxbow", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsExplicitValleyMap(string? mapHint)
+        => !string.IsNullOrWhiteSpace(mapHint)
+           && (mapHint.Contains("Valley", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("Map_Gameplay", StringComparison.OrdinalIgnoreCase));
+
+    private static string? DetectActiveMapName()
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        string?[] candidates =
+        {
+            GameObjectResolver.FindTimeManager()?.GetFullName(),
+            GameObjectResolver.FindGameMode()?.GetFullName(),
+            GameObjectResolver.FindGameInstance()?.GetFullName()
+        };
+
+        foreach (string? fullName in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(fullName))
+            {
+                continue;
+            }
+
+            if (fullName.Contains("Oxbow", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Oxbow";
+            }
+
+            if (fullName.Contains("Valley", StringComparison.OrdinalIgnoreCase)
+                || fullName.Contains("Map_Gameplay", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Valley";
+            }
+        }
+
+        return null;
+    }
+
+    private static string ReadPlayerVillageName()
+    {
+        var villageMgr = GameObjectResolver.FindVillageManager();
+        if (villageMgr != null && villageMgr.IsValid)
+        {
+            if (villageMgr.TryGetStringProperty("VillageName", out var vn) && !string.IsNullOrWhiteSpace(vn))
+            {
+                return vn.Trim();
+            }
+
+            if (villageMgr.TryGetStringProperty("TownName", out var tn) && !string.IsNullOrWhiteSpace(tn))
+            {
+                return tn.Trim();
+            }
+        }
+
+        return "Player Village";
+    }
+
+    private static bool TryReadSettlementName(UObject actor, out string name)
+    {
+        string[] propNames = { "VillageName", "TownName", "SettlementName", "DisplayName", "Name" };
+        foreach (string prop in propNames)
+        {
+            if (actor.TryGetStringProperty(prop, out var value) && !string.IsNullOrWhiteSpace(value))
+            {
+                name = value.Trim();
+                return true;
+            }
+        }
+
+        name = string.Empty;
+        return false;
     }
 }
 

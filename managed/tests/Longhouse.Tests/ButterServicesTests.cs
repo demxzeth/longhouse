@@ -1,5 +1,8 @@
+using System.Runtime.InteropServices;
 using Longhouse.Butter;
 using Longhouse.Interop;
+using Longhouse.Patching;
+using Longhouse.Runtime;
 using Xunit;
 
 namespace Longhouse.Tests;
@@ -345,5 +348,198 @@ public class ButterServicesTests
         Assert.Equal(2, captured.CurrentDay);
         Assert.Equal(Season.Summer, captured.CurrentSeason);
         Assert.Equal(3, captured.Year);
+    }
+
+    [Fact]
+    public unsafe void StGameTime_LayoutMatches24ByteUe4StructAndValidatesBoundaries()
+    {
+        Assert.Equal(24, Marshal.SizeOf<StGameTime>());
+
+        // Verify sequential [Hour, Minute, Second, Season, Day, Year] layout via pinned int[] conversion
+        int[] raw = { 14, 35, 22, (int)Season.Autumn, 3, 5 };
+        StGameTime fromPinned;
+        fixed (int* ptr = raw)
+        {
+            fromPinned = *(StGameTime*)ptr;
+        }
+
+        Assert.Equal(14, fromPinned.Hour);
+        Assert.Equal(35, fromPinned.Minute);
+        Assert.Equal(22, fromPinned.Second);
+        Assert.Equal((int)Season.Autumn, fromPinned.Season);
+        Assert.Equal(3, fromPinned.Day);
+        Assert.Equal(5, fromPinned.Year);
+        Assert.True(fromPinned.IsValid);
+
+        // Also verify reverse memory layout back into int[]
+        int[] roundTrip = new int[6];
+        var handle = GCHandle.Alloc(roundTrip, GCHandleType.Pinned);
+        try
+        {
+            Marshal.StructureToPtr(fromPinned, handle.AddrOfPinnedObject(), fDeleteOld: false);
+            Assert.Equal(raw, roundTrip);
+        }
+        finally
+        {
+            handle.Free();
+        }
+
+        // Valid boundaries
+        Assert.True(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.True(new StGameTime { Year = 10000, Season = 3, Day = 31, Hour = 23, Minute = 59, Second = 59 }.IsValid);
+
+        // Invalid boundaries
+        Assert.False(new StGameTime { Year = 0, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 10001, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = -1, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 4, Day = 1, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 0, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 32, Hour = 0, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = -1, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 24, Minute = 0, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 0, Minute = -1, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 0, Minute = 60, Second = 0 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = -1 }.IsValid);
+        Assert.False(new StGameTime { Year = 1, Season = 0, Day = 1, Hour = 0, Minute = 0, Second = 60 }.IsValid);
+    }
+
+    [Fact]
+    public void GameLifecycleService_DefaultsAndEnrichedEvents_WorkCorrectly()
+    {
+        var bus = new EventBus();
+        var lifecycle = new GameLifecycleService(bus);
+
+        Assert.Equal(Season.Spring, lifecycle.CurrentSeason);
+        Assert.Equal(1, lifecycle.CurrentYear);
+        Assert.Equal(1, lifecycle.CurrentDay);
+        Assert.Equal(8, lifecycle.CurrentHour);
+        Assert.Equal(0, lifecycle.CurrentMinute);
+
+        lifecycle.UpdateTimeSnapshot(year: 4, season: Season.Winter, day: 12, hour: 19, minute: 45);
+        Assert.Equal(4, lifecycle.CurrentYear);
+        Assert.Equal(Season.Winter, lifecycle.CurrentSeason);
+        Assert.Equal(12, lifecycle.CurrentDay);
+        Assert.Equal(19, lifecycle.CurrentHour);
+        Assert.Equal(45, lifecycle.CurrentMinute);
+
+        // Verify clamping
+        lifecycle.UpdateTimeSnapshot(year: 0, season: (Season)99, day: 0, hour: 30, minute: -5);
+        Assert.Equal(1, lifecycle.CurrentYear);
+        Assert.Equal(Season.Winter, lifecycle.CurrentSeason);
+        Assert.Equal(1, lifecycle.CurrentDay);
+        Assert.Equal(23, lifecycle.CurrentHour);
+        Assert.Equal(0, lifecycle.CurrentMinute);
+
+        SaveLoadedEvent? loaded = null;
+        SaveSavingEvent? saving = null;
+        NewCampaignStartedEvent? newCampaign = null;
+        using var subLoaded = bus.Subscribe<SaveLoadedEvent>(e => loaded = e);
+        using var subSaving = bus.Subscribe<SaveSavingEvent>(e => saving = e);
+        using var subNew = bus.Subscribe<NewCampaignStartedEvent>(e => newCampaign = e);
+
+        lifecycle.NotifySaveLoaded("AutoSave_2", @"C:\Saves\AutoSave_2.sav", isQuickOrAutoSave: true);
+        Assert.NotNull(loaded);
+        Assert.Equal("AutoSave_2", loaded!.SaveSlotName);
+        Assert.Equal(@"C:\Saves\AutoSave_2.sav", loaded.SaveFilePath);
+        Assert.True(loaded.IsQuickOrAutoSave);
+
+        bool allowed = lifecycle.NotifySaveSaving("ManualSlot", @"C:\Saves\ManualSlot.sav", isQuickOrAutoSave: false);
+        Assert.True(allowed);
+        Assert.NotNull(saving);
+        Assert.Equal("ManualSlot", saving!.SaveSlotName);
+        Assert.Equal(@"C:\Saves\ManualSlot.sav", saving.SaveFilePath);
+        Assert.False(saving.IsQuickOrAutoSave);
+
+        lifecycle.NotifyNewCampaignStarted("Oxbow");
+        Assert.NotNull(newCampaign);
+        Assert.Equal("Oxbow", newCampaign!.WorldKey);
+    }
+
+    [Fact]
+    public void SaveSessionService_TracksAndClearsActiveSaveAcrossLoadsAndNewCampaigns()
+    {
+        var session = new SaveSessionService();
+
+        Assert.Null(session.ActiveSaveSlotName);
+        Assert.Null(session.LastTouchedSaveFilePath);
+        Assert.False(session.IsNewCampaignSession);
+
+        session.UpdateActiveSave("  Slot_Alpha  ", @"  C:\Saves\Slot_Alpha.sav  ", isNewCampaign: false);
+        Assert.Equal("Slot_Alpha", session.ActiveSaveSlotName);
+        Assert.Equal(@"C:\Saves\Slot_Alpha.sav", session.LastTouchedSaveFilePath);
+        Assert.False(session.IsNewCampaignSession);
+
+        // Transition to new campaign clears slot/path and marks new-campaign state
+        session.UpdateActiveSave(null, null, isNewCampaign: true);
+        Assert.Null(session.ActiveSaveSlotName);
+        Assert.Null(session.LastTouchedSaveFilePath);
+        Assert.True(session.IsNewCampaignSession);
+
+        // Subsequent load/save replaces new-campaign flag and trims whitespace-only values to null
+        session.UpdateActiveSave("QuickSave_1", "   ", isNewCampaign: false);
+        Assert.Equal("QuickSave_1", session.ActiveSaveSlotName);
+        Assert.Null(session.LastTouchedSaveFilePath);
+        Assert.False(session.IsNewCampaignSession);
+    }
+
+    [Fact]
+    public void GameLifecycleObserver_SaveDirectoryWatcher_BaselinesEmitsOnceAndDebounces()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "longhouse_sav_watch_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string savePath = Path.Combine(tempDir, "QuickSave_1.sav");
+            File.WriteAllText(savePath, "initial-save");
+            DateTime baselineUtc = DateTime.UtcNow.AddSeconds(-10);
+            File.SetLastWriteTimeUtc(savePath, baselineUtc);
+
+            var bus = new EventBus();
+            var lifecycle = new GameLifecycleService(bus);
+            var hooks = new UFunctionHookRegistry();
+            var session = new SaveSessionService();
+            var savingEvents = new List<SaveSavingEvent>();
+            using var sub = bus.Subscribe<SaveSavingEvent>(e => savingEvents.Add(e));
+            using var observer = new GameLifecycleObserver(
+                lifecycle,
+                hooks,
+                saveSession: session,
+                saveGamesDirectoryOverride: tempDir);
+
+            // Start() baselines existing *.sav files without firing spurious events
+            observer.Start();
+            Assert.Empty(savingEvents);
+            Assert.Null(session.ActiveSaveSlotName);
+
+            // Advance write timestamp and poll -> fires once with enriched metadata & updates SaveSessionService
+            File.WriteAllText(savePath, "updated-save-1");
+            File.SetLastWriteTimeUtc(savePath, baselineUtc.AddSeconds(5));
+            observer.PollSaveDirectory();
+
+            var evt = Assert.Single(savingEvents);
+            Assert.Equal("QuickSave_1", evt.SaveSlotName);
+            Assert.True(evt.IsQuickOrAutoSave);
+            Assert.Equal(savePath, evt.SaveFilePath);
+            Assert.Equal("QuickSave_1", session.ActiveSaveSlotName);
+            Assert.Equal(savePath, session.LastTouchedSaveFilePath);
+
+            // Immediate second poll with unchanged timestamp does not fire
+            observer.PollSaveDirectory();
+            Assert.Single(savingEvents);
+
+            // Immediate touch inside 2s debounce window is suppressed even with newer timestamp
+            File.WriteAllText(savePath, "updated-save-2");
+            File.SetLastWriteTimeUtc(savePath, baselineUtc.AddSeconds(15));
+            observer.PollSaveDirectory();
+            Assert.Single(savingEvents);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 }

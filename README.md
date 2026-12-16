@@ -2,11 +2,11 @@
 
 **English** | [Русский](README.ru.md)
 
-**Documentation:** **English** ([Getting Started](docs/en/getting-started.md) · [Modding API](docs/en/modding-api.md) · [LLM NPC Mod Guide](docs/en/llm-npc-mod-guide.md)) | **Русский** ([Быстрый старт](docs/ru/getting-started.md) · [Modding API](docs/ru/modding-api.md) · [LLM-диалоги NPC](docs/ru/llm-npc-mod-guide.md) · [UMG-меню модов](docs/modding/umg-mod-menu.md) · [Релиз v0.1.0](docs/releases/v0.1.0-platform-upgrade.md))
+**Documentation:** **English** ([Getting Started](docs/en/getting-started.md) · [Modding API](docs/en/modding-api.md) · [LLM NPC Mod Guide](docs/en/llm-npc-mod-guide.md) · [v0.1.0 Live Fixes & API (RU)](docs/releases/v0.1.0-live-game-fixes-and-api.md)) | **Русский** ([Быстрый старт](docs/ru/getting-started.md) · [Modding API](docs/ru/modding-api.md) · [LLM-диалоги NPC](docs/ru/llm-npc-mod-guide.md) · [UMG-меню модов](docs/modding/umg-mod-menu.md) · [Релиз v0.1.0](docs/releases/v0.1.0-platform-upgrade.md) · [Исправления и API v0.1.0](docs/releases/v0.1.0-live-game-fixes-and-api.md))
 
 **Longhouse** is an open-source, hybrid C++20 + .NET 8 modding framework and SDK for **Medieval Dynasty** (verified on **Medieval Dynasty 2.1.1.2**, Unreal Engine 4.27.2 Win64 — Steam, GOG, and Epic; UE5 compatibility is experimental/planned).
 
-> **v0.1.0 Component Status:** Core native proxy (`dwmapi.dll` with statically linked `MinHook`), `ProcessEvent` hooking, vanilla UMG Mod Menu / MCM, `ManagedPatchRegistry` (`IManagedPatchBackend`), `IModSettingsService`, `IGameThreadDispatcher`, `ITextInputService`, `UFunctionCall`, `UWorldQuery`, `Longhouse.Game` domain SDK (13 services), and offline `SdkDumper` (`umg_dump.txt` → C#) are verified. Ships with **zero third-party managed DLLs** (pure `Longhouse.*.dll`). `DumpLiveClasses` is **alpha** (`TODO - Coop`: Co-Op multiplayer networking is planned for a future release). See [v0.1.0 Platform Upgrade Notes (RU)](docs/releases/v0.1.0-platform-upgrade.md).
+> **v0.1.0 Component Status:** Core native proxy (`dwmapi.dll` with statically linked `MinHook`), `ProcessEvent` hooking, vanilla UMG Mod Menu / MCM, `ManagedPatchRegistry` (`IManagedPatchBackend`), `IModSettingsService`, `IGameThreadDispatcher`, `ITextInputService`, `ISaveSessionService`, `UFunctionCall`, `UWorldQuery`, `Longhouse.Game` domain SDK (**14 services**), and offline `SdkDumper` (`umg_dump.txt` → C#) are verified. Ships with **zero third-party managed DLLs** (pure `Longhouse.*.dll`). `DumpLiveClasses` is **alpha** (`TODO - Coop`: Co-Op multiplayer networking is planned for a future release). See [v0.1.0 Platform Upgrade Notes (RU)](docs/releases/v0.1.0-platform-upgrade.md) and [v0.1.0 Live-Game Fixes & New APIs (RU)](docs/releases/v0.1.0-live-game-fixes-and-api.md).
 
 Inspired by Bannerlord's **BUTR / ButterLib / Harmony** ecosystem, Longhouse pairs a lightweight native `dwmapi.dll` proxy and UE4.27+/UE5 hooking core with a modern C# (.NET 8) mod loader, shared services, two-level patching, and dynamic/typed reflection.
 
@@ -50,9 +50,9 @@ Inspired by Bannerlord's **BUTR / ButterLib / Harmony** ecosystem, Longhouse pai
 4. **Dynamic Reflection & SDK Generator (`Longhouse.UE5`):**
    - Runtime wrappers for `UObject`, `UClass`, `UFunction`, `FName`, `FProperty`, `UFunctionCall`, and `UWorldQuery` (compatible with UE 4.27's `FNamePool` / `FUObjectArray` / `FProperty` model as well as UE5), plus an SDK Dumper for generating typed C# bindings (`Longhouse.SDK.MedievalDynasty`).
 5. **Mod Loader & Shared Services (`Longhouse.Core`, `Longhouse.Butter`):**
-   - Discovers `Mods/<ModId>/mod.json` in the game's `Binaries/Win64/` directory (auto-created on first launch), resolves topological dependencies, and provides `EventBus`, `ModPersistence`, `Localization`, `IHotkeyService` (including `RegisterHold`), `ITextInputService`, auto-wired `IGameLifecycleService`, `IModSettingsService`, and `IGameThreadDispatcher`.
-6. **Medieval Dynasty Domain SDK (`Longhouse.Game`):**
-   - High-level, null-safe domain services built on UE reflection: `IPlayerService`, `IInventoryService`, `IItemCatalogService`, `ITradeService`, `INpcService`, `INpcNavigationService`, `INpcCombatSupportService`, `INpcAnimationService`, `IVillageService`, `IDialogueUiService`, `IWorldSpeechBubbleService`, `IWorldEnvironmentService`, and `ICrimeService`.
+   - Discovers `Mods/<ModId>/mod.json` in the game's `Binaries/Win64/` directory (auto-created on first launch), resolves topological dependencies, and provides `EventBus`, `ModPersistence`, `Localization`, `IHotkeyService` (including `RegisterHold`), `ITextInputService`, `ISaveSessionService`, auto-wired `IGameLifecycleService` (`CurrentMinute`, `NewCampaignStartedEvent`, enriched `SaveLoadedEvent` / `SaveSavingEvent`, and `.sav` directory fallback watcher), `IModSettingsService`, and `IGameThreadDispatcher`.
+6. **Medieval Dynasty Domain SDK (`Longhouse.Game` — 14 Services):**
+   - High-level, null-safe domain services built on UE reflection: `IPlayerService`, `IInventoryService`, `INpcInventoryService`, `IItemCatalogService`, `ITradeService`, `INpcService`, `INpcNavigationService`, `INpcCombatSupportService`, `INpcAnimationService`, `IVillageService`, `IDialogueUiService`, `IWorldSpeechBubbleService`, `IWorldEnvironmentService`, and `ICrimeService`.
 
 See [ADR-001: Hybrid Runtime](docs/architecture/ADR-001-hybrid-runtime.md), [Native-Managed C ABI](docs/architecture/native-managed-abi.md), and the [UMG Mod Menu & Settings Guide](docs/modding/umg-mod-menu.md) for architecture details, or jump to the [English Modder Docs](docs/en/getting-started.md) / [Документация на русском](docs/ru/getting-started.md).
 
@@ -79,7 +79,8 @@ Longhouse/
 │   ├── modding/
 │   │   └── umg-mod-menu.md             # Vanilla UMG Mod Menu & IModSettingsService guide
 │   └── releases/
-│       └── v0.1.0-platform-upgrade.md  # Wave 1 + Wave 2 platform upgrade changelog (RU)
+│       ├── v0.1.0-platform-upgrade.md          # Wave 1 + Wave 2 platform upgrade changelog (RU)
+│       └── v0.1.0-live-game-fixes-and-api.md   # Live-game fixes & new SDK APIs (RU)
 ├── native/                             # C++20 native core & dwmapi.dll proxy
 │   ├── CMakeLists.txt
 │   ├── include/longhouse/abi.h         # C ABI header

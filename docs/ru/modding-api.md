@@ -24,7 +24,7 @@ public interface IMod
 - `Logger` (`ILogger`) — `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` (пишет в `longhouse_native.log`)
 - `Config` (`IConfigService`) — `Load<T>(fileName = "config.json")` и `Save<T>(config, fileName = "config.json")` в `ModDirectory`
 - `ModDirectory` / `LonghouseDirectory` (`string`)
-- `Services` (`IServiceProvider`) — доступ к `IEventBus`, `IGameLifecycleService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `ITextInputService`, `IModSettingsService`, `IGameThreadDispatcher`, `UFunctionHookRegistry` и всем 13 доменным сервисам `Longhouse.Game`
+- `Services` (`IServiceProvider`) — доступ к `IEventBus`, `IGameLifecycleService`, `ISaveSessionService`, `IModPersistenceService`, `ILocalizationService`, `IHotkeyService`, `ITextInputService`, `IModSettingsService`, `IGameThreadDispatcher`, `UFunctionHookRegistry` и всем **14** доменным сервисам `Longhouse.Game`
 
 ### Разрешение зависимостей и отказоустойчивая диагностика
 `ModDependencyResolver` выполняет топологическую сортировку по `dependencies` из `mod.json` (с проверкой отсутствующих зависимостей и циклов), используя `loadPriority` для детерминированного порядка.
@@ -81,7 +81,7 @@ hook?.Enable();
 
 ## 3. `Longhouse.Butter` — Общие сервисы
 
-### `IEventBus` и `IGameLifecycleService`
+### `IEventBus`, `IGameLifecycleService` и `ISaveSessionService`
 Публикация и подписка на типизированные события с приоритетом и поддержкой отмены (`ICancellableEvent`):
 
 ```csharp
@@ -94,15 +94,31 @@ if (Context.Services.GetService(typeof(IEventBus)) is IEventBus eventBus)
 }
 ```
 
-Встроенные события жизненного цикла в `Longhouse.Butter` **автоматически подключены** через `Longhouse.Runtime.GameLifecycleObserver` (опрос `BP_TimeManager_C.Time` и `PC_Player_C.PlayerCharacterReference` с интервалом 0.5 с и явным игнорированием `P_InitPawn_C`, плюс `ProcessEvent`-хуки на `GameplayStatics.LoadGameFromSlot` / `SaveGameToSlot`):
+Встроенные события жизненного цикла в `Longhouse.Butter` **автоматически подключены** через `Longhouse.Runtime.GameLifecycleObserver`:
+- опрос `BP_TimeManager_C.Time` (`StGameTime` — 24-байтовая структура `[Hour, Minute, Second, Season, Day, Year]`) раз в `0.5` с с обновлением `IGameLifecycleService.CurrentMinute` и `CurrentHour` (по умолчанию `8`);
+- опрос `PC_Player_C.PlayerCharacterReference` с интервалом `0.5` с (явное игнорирование `P_InitPawn_C`) + fallback для **Continue** из главного меню (`SaveLoadedEvent` при появлении живого павна вне 3-секундного окна после загрузки/новой кампании);
+- `ProcessEvent`-хуки на реальные `UFunction` сохранения/загрузки/новой кампании (`GM_MedievalDynasty_C`: `BPI_QuickSave`, `BPI_AutoSave`, `BPI_SaveGameToSelectedSlot`, `BPI_CreateNewSaveGame`, `BPI_SaveData`, `BPI_LoadGameFromSelectedSlot`, `BPI_QuickLoad`, `BPI_OnSaveLoad`, `SaveLoadTasksEnd`, `LoadNewGameMaps`; `BP_SystemsManager_C:SaveSystems`; `BP_VillageManager_C:LoadSaveFileIntoSystem_OnFinish`; `GameplayStatics`) с 2-секундным дебаунсом;
+- fallback-наблюдатель каталога `.sav` (`%LOCALAPPDATA%\Medieval_Dynasty\Saved\SaveGames`, опрос раз в `1.0` с с фиксацией базового снимка при `Start()`).
+
+События жизненного цикла:
 - `GameInitializedEvent(string GameVersion)`
 - `GameTickEvent(float DeltaSeconds)` (~60 Гц тик игрового потока)
-- `SaveLoadedEvent(string SaveSlotName)`
-- `SaveSavingEvent(string SaveSlotName)` (`ICancellableEvent` — `IsCancelled = true` отменяет оригинальный `SaveGameToSlot`)
+- `SaveLoadedEvent(string SaveSlotName, string? SaveFilePath = null, bool IsQuickOrAutoSave = false)`
+- `SaveSavingEvent(string SaveSlotName, string? SaveFilePath = null, bool IsQuickOrAutoSave = false)` (`ICancellableEvent` — `IsCancelled = true` отменяет оригинальный вызов сохранения)
+- `NewCampaignStartedEvent(string WorldKey)`
 - `SeasonChangedEvent(Season PreviousSeason, Season NewSeason, int Year)`
 - `DayChangedEvent(int NewDay, Season CurrentSeason, int Year)`
 - `HourChangedEvent(int NewHour, int CurrentDay, Season CurrentSeason, int Year)`
 - `PlayerSpawnedEvent(nint PlayerControllerPtr, nint PawnPtr)`
+
+Сервис сессии сохранения **`ISaveSessionService`** отслеживает актуальный активный слот, путь последнего `.sav`-файла и признак новой кампании:
+```csharp
+if (Context.Services.GetService(typeof(ISaveSessionService)) is ISaveSessionService saveSession &&
+    Context.Services.GetService(typeof(IGameLifecycleService)) is IGameLifecycleService lifecycle)
+{
+    Logger.Info($"Слот: {saveSession.ActiveSaveSlotName ?? "none"} | Файл: {saveSession.LastTouchedSaveFilePath} | Время: {lifecycle.CurrentHour:00}:{lifecycle.CurrentMinute:00}");
+}
+```
 
 ### `IModPersistenceService`
 Хранение данных мода для каждого слота сохранения в `Longhouse/SaveData/`:
@@ -283,35 +299,42 @@ string? classJson = cls?.ExportMetadataJson(includeSuper: true);
 
 ## 5. `Longhouse.Game` — Доменные сервисы Medieval Dynasty
 
-`Longhouse.Game` предоставляет 13 типобезопасных, null-safe доменных сервисов, автоматически регистрируемых в `Bootstrap` через `LonghouseGameServices.RegisterAll(...)`. Все сервисы доступны через `Context.Services.GetService(typeof(IService))` и безопасно возвращают пустые/дефолтные значения при офлайн-выполнении (например, в юнит-тестах).
+`Longhouse.Game` предоставляет **14** типобезопасных, null-safe доменных сервисов, автоматически регистрируемых в `Bootstrap` через `LonghouseGameServices.RegisterAll(...)`. Все сервисы доступны через `Context.Services.GetService(typeof(IService))` и безопасно возвращают пустые/дефолтные значения при офлайн-выполнении (например, в юнит-тестах).
 
 | Интерфейс сервиса | Основные возможности |
 |---|---|
 | `IPlayerService` | `GetPlayerCharacter()` (находит `BP_PlayerCharacter_C`, игнорируя `P_InitPawn_C`), `GetSnapshot()`, `AddSkillProgress(PlayerSkillType, float)` (через `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`), `AdjustStat(PlayerStatKind, float)` (на `BP_CharacterStatsComponent` в шкале `0.0..1.0`), событие `PlayerDamaged` |
 | `IItemCatalogService` | Каталог `DT_Items`: `GetAllItems()`, `FindByRowName()`, `FindByNameOrAlias()`, `RegisterAlias()`, `RegisterItem()`, `RefreshFromDataTable()` |
-| `IInventoryService` | Работает с `BP_PlayerCharacter_C.InventoryComponent` через `UFunctionCall` (`AddItemToInventory_BPI`, `RemoveItemFromInventory_ForTransfer`; монеты — `FName("Coin")` с fallback `"Coins"`): `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `TryDepositToPlayerVillageStorage()` |
+| `IInventoryService` | Работает с `BP_PlayerCharacter_C.InventoryComponent` через `UFunctionCall` (`AddItemToInventory_BPI`, `RemoveItemFromInventory_ForTransfer`; монеты масштабируются `1:10` через `CoinUnitsPerWholeCoin = 10`, `FName("Coin")` с fallback `"Coins"`): `GetPlayerCoins()`, `TryAddPlayerCoins()`, `TryRemovePlayerCoins()`, `GetPlayerItems()`, `GetPlayerItemCount()`, `TryGiveItemToPlayer()`, `TryTakeItemFromPlayer()`, `GetPlayerCurrentWeightKg()`, `GetPlayerMaxWeightKg()`, `GetPlayerWeightSummary()` (`PlayerWeightSummary`), `GetPlayerEquippedItems()`, `TryTransferItemBetweenPlayerAndNpc()`, `TryDepositToPlayerVillageStorage()` |
+| `INpcInventoryService` | Инвентарь и монеты живых NPC (`Coin` `1:10`): `HasInventoryComponent()`, `GetNpcCoins()`, `GetNpcItems()`, `TryAddNpcItem()`, `TryRemoveNpcItem()` |
 | `ITradeService` | `OpenTradeWindow(merchantActorPtr)`, одноразовый `IDisposable` модификатор `SetTemporaryPriceModifier(buyMult, sellMult, merchantActorPtr)`, `GetEffectivePriceModifier()`, событие `TransactionCompleted` |
-| `INpcService` | Стабильный `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()`, `GetFromActor()`, `FindByPersistentId()`, `FindNearbyNpcs()`, `SetAffection()`, `SetMood()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, событие `GiftGivenToNpc` |
-| `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` |
+| `INpcService` | Стабильный `ComputePersistentNpcId(DisplayName + Gender + BirthYear)`, `GetFromDialogue()` (`PC_Player_C` → `BP_RelationsComponent.InDialogueCharacter` с fallback по `SpeakerName` в радиусе 6 м), `GetFromActor()` (читает `BP_CharacterStatsComponent_C` / `BP_CharacterRelationsComponent_C`, автозаполняет `VillageName`), `FindByPersistentId()`, `FindNearbyNpcs()` (отфильтровывает неинициализированных `BP_NPC_C_*`), `SetAffection()` и `SetMood()` (с автообновлением `UI_Dialogue_C`), `RefreshDialogueStats()`, `SetNpcSkillProgress()`, `RecruitToPlayerVillage()`, событие `GiftGivenToNpc` |
+| `INpcNavigationService` | `PauseRoutineAi()`, `ResumeRoutineAi()`, `FollowActor()`, `MoveToLocation()`, `StopMovement()`, `LookAt()`, `ResolveLandmarkOrBuilding()` (здания игрока `BP_MasterBuild_C`, поселения Valley/Oxbow EN/RU, ориентиры и живые NPC) |
 | `INpcCombatSupportService` | `FindHostilesInRadius()`, `TryCommandNativeAttack()`, `ApplyCompanionStrike()` (вызывает `UGameplayStatics::ApplyDamage` через `UFunctionCall`), событие `HostileKilledNearby` |
-| `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()`, `StopActiveEmote()` |
+| `INpcAnimationService` | `IsUsingFurnitureOrWorkstation()`, `PlayEmote(npcActorPtr, NpcEmoteKind)`, `PlayAnimMontageByName()` (сессионно-кэшируемый поиск `UAnimMontage` в `GObjects` + `Mesh.GetAnimInstance().Montage_Play`), `StopActiveEmote()` (`Montage_Stop`) |
 | `IVillageService` | `GetPlayerVillageOverview()`, `AddDynastyReputation()` (`DynastyReputation` — строго `int32` / `int`, смещение `784`, никогда не `float`), `AssignVillagerToWorkplace()`, `AssignVillagerToHouse()`, `SetBuildingProductionFocus()` |
 | `IDialogueUiService` | `RegisterCustomTopOption()` (возвращает `IDisposable`, Prefix-хук на `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` с `SkipOriginal = true` без смещения ванильных индексов `0..N-1`), `GetRegisteredCustomOptions()`, `SetNpcReplyText()`, `GetCurrentVanillaReplies()` (разрешает `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`), `TriggerVanillaReply()`, `ShowHudToast()` |
 | `IWorldSpeechBubbleService` | `ShowBubbleAboveNpc(npcActorPtr, text, durationSeconds)` |
-| `IWorldEnvironmentService` | `GetDateTime()` (`GameDateTime` с `TimeOfDayLabel`), `GetWeather()` (`WeatherSnapshot`) |
+| `IWorldEnvironmentService` | `GetDateTime()` (читает `BP_TimeManager_C.Time` как 24-байтовую структуру `StGameTime`), `GetWeather()` (`WeatherSnapshot`), `ResolveNearestSettlement(worldLocation, maxRadiusMeters = 350f)`, `GetCurrentPlayerSettlement()` |
 | `ICrimeService` | Событие `CrimeCommitted`, `ReportCrime(CrimeEvent)` |
 
 ### Верифицированные детали UE 4.27 (Medieval Dynasty)
 
-При работе с `Longhouse.Game` и прямом использовании `UObject` / `UFunctionCall` учитывайте следующие проверенные на живой игре детали UE 4.27:
+При работе с `Longhouse.Game` и прямом использовании `UObject` / `UFunctionCall` учитывайте следующие проверенные на живой игре детали UE 4.27 (подробнее см. [Исправления для живой игры и новые API (v0.1.0)](../releases/v0.1.0-live-game-fixes-and-api.md)):
 
 1. **`VillageService` (`DynastyReputation`):** свойство имеет тип строго **`int32`** (`int`, смещение `784`), никогда не `float`.
-2. **`InventoryService` (`BP_PlayerCharacter_C.InventoryComponent`):** операции выполняются через `UFunctionCall`:
+2. **`InventoryService` и `INpcInventoryService` (`InventoryComponent`):** операции выполняются через `UFunctionCall`:
    - `AddItemToInventory_BPI` вызывается с `PassCondition=1`, `UpdateInventory=1`, `CountAsPickUp=1`;
    - `RemoveItemFromInventory_ForTransfer` вызывается с `ItemName`, `UpdateInventory=1`;
-   - монеты адресуются через `FName("Coin")` с fallback `"Coins"`.
+   - монеты хранятся в десятых долях (**`1:10`**, `CoinUnitsPerWholeCoin = 10`) под `FName("Coin")` (fallback `"Coins"`): `TryAddPlayerCoins(25)` передаёт `250` внутренних единиц, а `GetPlayerCoins()` / `GetNpcCoins()` делят на `10`;
+   - `GetPlayerEquippedItems()` читает `IsEquipped`-стеки, `GetCurrentlyEquippedItem`, `ArmorCharacter` / `FindArmor` и `QuickSlots` (без содержимого рюкзака).
 3. **`PlayerService` (`BP_CharacterStatsComponent`):** витальные параметры (`health`, `water`, `Food`, `Stamina`, `Dirtiness`, `Poison`, `Cold`, `Overheating`, `IsInjured`, `IsSick`) читаются и записываются на дочернем компоненте `BP_CharacterStatsComponent` с сохранением нормализованной шкалы **`0.0..1.0`**. Навыки обновляются вызовом `SetSkillActualProgress(SkillToUpdate: byte, NewProgress: float)`.
-4. **`DialogueUiService` (`UI_Dialogue_C` / `UI_Reply_C`):** контейнер реплик разрешается в порядке `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`. Клики по пользовательским верхним опциям перехватываются Prefix-хуком на `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` (`SkipOriginal = true`), не сдвигая ванильные индексы ответов `0..N-1`.
+4. **`NpcService` (`BP_CharacterStatsComponent_C` / `BP_CharacterRelationsComponent_C` / `UI_Dialogue_C`):**
+   - `GetFromDialogue()` разрешает собеседника через `PC_Player_C` → `PlayerCharacterReference` → `BP_RelationsComponent.InDialogueCharacter` (с fallback на `SpeakerName` в радиусе `6` м);
+   - `Name`/`Sex`/`Age`/`CurrentMood`/`TargetMood` читаются с `BP_CharacterStatsComponent_C`, `Affection` (`IncreaseAffection` / `Decrease Affection`) — с `BP_CharacterRelationsComponent_C`;
+   - `SetAffection()` и `SetMood()` автоматически вызывают `RefreshDialogueStats()` для живого обновления `UI_Dialogue_C.txt_Affection` и `txt_Mood`.
+5. **`DialogueUiService` (`UI_Dialogue_C` / `UI_Reply_C`):** контейнер реплик разрешается в порядке `PlayerResponseVerticalBox` → `PlayerResponseBox` → `RepliesBox`. Клики по пользовательским верхним опциям перехватываются Prefix-хуком на `BndEvt__Button_52_K2Node_ComponentBoundEvent_39_OnButtonClickedEvent__DelegateSignature` (`SkipOriginal = true`), не сдвигая ванильные индексы ответов `0..N-1`.
+6. **`WorldEnvironmentService` (`BP_TimeManager_C.Time`):** `Time` / `ST_Time` — 24-байтовая структура `StGameTime` `[Hour, Minute, Second, Season, Day, Year]`; `ResolveNearestSettlement()` проверяет деревню игрока (`BP_MasterBuild_C` + `BP_VillageManager_C`), живые маркеры поселений и таблицы **Valley** / **Oxbow**.
 
 ```csharp
 using Longhouse.Game;

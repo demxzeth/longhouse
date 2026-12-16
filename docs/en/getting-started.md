@@ -33,6 +33,7 @@ Longhouse deploys alongside `Medieval_Dynasty-Win64-Shipping.exe` (typically `<G
     │   ├── Longhouse.Interop.dll
     │   ├── Longhouse.Patching.dll
     │   ├── Longhouse.Butter.dll
+    │   ├── Longhouse.Game.dll
     │   └── Longhouse.UE5.dll
     └── Logs\
         └── longhouse_native.log                # Created at runtime
@@ -82,6 +83,10 @@ Create a new folder for your mod (e.g. `MyFirstMod/`) and configure `MyFirstMod.
     </Reference>
     <Reference Include="Longhouse.UE5">
       <HintPath>path\to\Longhouse\Runtime\Longhouse.UE5.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.Game">
+      <HintPath>path\to\Longhouse\Runtime\Longhouse.Game.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
@@ -190,5 +195,7 @@ Launch the game and open **«Моды»** in the Main Menu to see your mod and i
 ---
 
 ## Next Steps
-- [Modding API Reference](modding-api.md) — `IMod`, `EventBus`, `[UFunctionHook]`, `IModSettingsService`, and UE 4.27 reflection.
+- [Modding API Reference](modding-api.md) — `IMod`, `EventBus`, `ISaveSessionService`, `IGameLifecycleService` (`CurrentMinute`, `NewCampaignStartedEvent`, enriched `SaveLoadedEvent` / `SaveSavingEvent`), `[UFunctionHook]`, `IModSettingsService`, UE 4.27 reflection, and all **14** `Longhouse.Game` domain services (including `INpcInventoryService`).
+- [Building an LLM / AI NPC Dialogue Mod](llm-npc-mod-guide.md) — end-to-end walkthrough for `UI_Dialogue_C` and `Longhouse.Game`.
 - [UMG Mod Menu Architecture (RU)](../modding/umg-mod-menu.md) — Deep dive into Medieval Dynasty's vanilla UMG prefabs.
+- [v0.1.0 Live-Game Fixes & New APIs (RU)](../releases/v0.1.0-live-game-fixes-and-api.md) — Release notes for `v0.1.0` fixes and API additions.
