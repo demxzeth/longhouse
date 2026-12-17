@@ -174,14 +174,16 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
     private static readonly TimeSpan SettlementCacheTtl = TimeSpan.FromSeconds(20);
 
     private readonly IGameLifecycleService? _lifecycle;
+    private readonly ILogger _logger;
     private readonly object _settlementCacheLock = new();
     private readonly List<IDisposable> _subscriptions = new();
     private SettlementCacheSnapshot? _settlementCache;
     private bool _disposed;
 
-    public WorldEnvironmentService(IGameLifecycleService? lifecycle = null, IEventBus? eventBus = null)
+    public WorldEnvironmentService(IGameLifecycleService? lifecycle = null, IEventBus? eventBus = null, ILogger? logger = null)
     {
         _lifecycle = lifecycle;
+        _logger = logger ?? new LonghouseLogger("Longhouse.Game.WorldEnv");
         if (eventBus != null)
         {
             _subscriptions.Add(eventBus.Subscribe<SaveLoadedEvent>(_ => InvalidateSettlementCache()));
@@ -346,13 +348,13 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
                 return _settlementCache;
             }
 
-            var refreshed = BuildSettlementCache(now);
+            var refreshed = BuildSettlementCache(now, _logger);
             _settlementCache = refreshed;
             return refreshed;
         }
     }
 
-    private static SettlementCacheSnapshot BuildSettlementCache(DateTime now)
+    private static SettlementCacheSnapshot BuildSettlementCache(DateTime now, ILogger? logger = null)
     {
         var buildings = new List<CachedBuildingPos>();
         foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
@@ -380,13 +382,14 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
         }
 
         var markerArray = markers.ToArray();
+        string activeMap = DetectActiveMapName(markerArray, logger);
         return new SettlementCacheSnapshot
         {
             CachedAtUtc = now,
             PlayerBuildings = buildings.ToArray(),
             PlayerVillageName = playerVillageName,
             LiveMarkers = markerArray,
-            ActiveMapName = DetectActiveMapName(markerArray)
+            ActiveMapName = activeMap
         };
     }
 
@@ -612,14 +615,21 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
 
     private static bool IsOxbowMap(string? mapHint)
         => !string.IsNullOrWhiteSpace(mapHint)
-           && mapHint.Contains("Oxbow", StringComparison.OrdinalIgnoreCase);
+           && (mapHint.Contains("Oxbow", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("MP_Map", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("_Multi", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("Coop", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("Piastovia", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("Klonica", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("Ostoya", StringComparison.OrdinalIgnoreCase)
+               || mapHint.Contains("Skauki", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsExplicitValleyMap(string? mapHint)
         => !string.IsNullOrWhiteSpace(mapHint)
            && (mapHint.Contains("Valley", StringComparison.OrdinalIgnoreCase)
                || mapHint.Contains("Map_Gameplay", StringComparison.OrdinalIgnoreCase));
 
-    private static string DetectActiveMapName(IReadOnlyList<CachedSettlementMarker>? liveMarkers = null)
+    private static string DetectActiveMapName(IReadOnlyList<CachedSettlementMarker>? liveMarkers = null, ILogger? logger = null)
     {
         if (!NativeHostBridge.IsInitialized)
         {
@@ -628,8 +638,10 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
 
         UObject?[] objects =
         {
+            GameObjectResolver.FindPlayerCharacter(),
             GameObjectResolver.FindTimeManager(),
             GameObjectResolver.FindGameMode(),
+            UObject.Find("GS_GameState_C"),
             GameObjectResolver.FindVillageManager(),
             GameObjectResolver.FindPlayerController(),
             GameObjectResolver.FindGameInstance()
@@ -649,8 +661,12 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
                 hints.Add(fullName);
             }
 
-            if (obj.TryGetProperty<byte>("bIsOxbow", out byte isOxbow) && isOxbow != 0)
+            if ((obj.TryGetProperty<byte>("bIsOxbow", out byte isOxbow) && isOxbow != 0)
+                || (obj.TryGetProperty<byte>("IsOxbow", out byte isOxbow2) && isOxbow2 != 0)
+                || (obj.TryGetProperty<byte>("bIsCoopMap", out byte isCoopMap) && isCoopMap != 0)
+                || (obj.TryGetProperty<byte>("bIsCoop", out byte isCoop) && isCoop != 0))
             {
+                logger?.Info($"[WorldEnv] Active map detected as 'Oxbow' via bool flag on '{obj.GetName()}'.");
                 return "Oxbow";
             }
 
@@ -673,7 +689,11 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
             }
         }
 
-        return ResolveMapRegionFromHints(hints, markerNames);
+        string resolved = ResolveMapRegionFromHints(hints, markerNames);
+        logger?.Info(
+            $"[WorldEnv] DetectActiveMapName resolved='{resolved}', markers={liveMarkers?.Count ?? 0}, " +
+            $"playerHint='{hints.FirstOrDefault() ?? "<none>"}'.");
+        return resolved;
     }
 
     private static string ReadPlayerVillageName()

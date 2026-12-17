@@ -161,9 +161,12 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 
     private const byte SlateVisibilityVisible = 0;
     private const byte SlateVisibilityCollapsed = 1;
+    private const byte SlateVisibilityHidden = 2;
     private const byte SlateVisibilityHitTestInvisible = 3;
     private const float ReplyPitchPx = 48f;
+    private const float SubmenuPitchPx = 72f;
     private const float ReplyRowHeightPx = 44f;
+    private const float MaxButtonWidthPx = 460f;
     private const int IsConfirmBlockedFallbackOffset = 1568;
 
     private static readonly string[] ReplyAuxiliaryTextFields =
@@ -490,8 +493,10 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 
         nint existingWidgetPtr = 0;
         int topCount = 0;
+        bool isSubmenuOpen = false;
         lock (_gate)
         {
+            isSubmenuOpen = _submenuWidgetsByDialogue.TryGetValue(dialogueWidgetPtr, out var activeSubmenu) && activeSubmenu.Count > 0;
             if (_topButtonsByDialogue.TryGetValue(dialogueWidgetPtr, out var existingList))
             {
                 for (int i = 0; i < existingList.Count; i++)
@@ -507,13 +512,16 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             }
         }
 
+        float estVanillaHeight = EstimateVanillaRepliesHeight(dialogueWidgetPtr);
         if (existingWidgetPtr != 0)
         {
             var existingWidget = new UObject(existingWidgetPtr);
             if (existingWidget.IsValid)
             {
+                float existingYOffset = -ReplyPitchPx - estVanillaHeight;
+                RefreshReplyCanvasLayout(dialogue, existingWidget, existingYOffset);
                 ConfigureCustomReplyWidget(existingWidget, label, isInteractive: true);
-                TrySetWidgetVisibility(existingWidget, SlateVisibilityVisible);
+                TrySetWidgetVisibility(existingWidget, isSubmenuOpen ? SlateVisibilityCollapsed : SlateVisibilityVisible);
                 lock (_gate)
                 {
                     _customWidgetHandlers[existingWidgetPtr] =
@@ -548,14 +556,14 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             return false;
         }
 
-        float yOffset = -(topCount + 1) * ReplyPitchPx;
+        float yOffset = -ReplyPitchPx - estVanillaHeight - (topCount * ReplyPitchPx);
         if (!TryAttachReplyWidget(dialogue, widget, yOffset))
         {
             return false;
         }
 
         ConfigureCustomReplyWidget(widget, label, isInteractive: true);
-        TrySetWidgetVisibility(widget, SlateVisibilityVisible);
+        TrySetWidgetVisibility(widget, isSubmenuOpen ? SlateVisibilityCollapsed : SlateVisibilityVisible);
 
         lock (_gate)
         {
@@ -655,7 +663,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
                 continue;
             }
 
-            float yOffset = i * ReplyPitchPx;
+            float yOffset = -ReplyPitchPx - ((items.Count - 1 - i) * SubmenuPitchPx);
             if (!TryAttachReplyWidget(dialogue, widget, yOffset))
             {
                 continue;
@@ -929,9 +937,83 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         return string.Empty;
     }
 
+    private float EstimateVanillaRepliesHeight(nint dialogueWidgetPtr)
+    {
+        var texts = GetVanillaReplyTexts(dialogueWidgetPtr);
+        if (texts.Count == 0)
+        {
+            return 40f;
+        }
+
+        float total = 0f;
+        foreach (string text in texts)
+        {
+            int lines = 1;
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                lines = Math.Max(1, (int)MathF.Ceiling(text.Trim().Length / 40f));
+            }
+
+            total += 40f + ((lines - 1) * 30f);
+        }
+
+        return Math.Max(40f, total);
+    }
+
+    private static (UObject? Canvas, UObject? CanvasChild) ResolveEnclosingCanvasAndChild(UObject dialogue)
+    {
+        UObject? responseBox = ResolvePlayerResponseBox(dialogue) ?? ResolveRepliesContainer(dialogue);
+        UObject? cursor = responseBox;
+        for (int depth = 0; depth < 8 && cursor != null && cursor.IsValid; depth++)
+        {
+            UObject? parent = null;
+            using (var getParentCall = UFunctionCall.Create(cursor, "GetParent"))
+            {
+                if (getParentCall.IsValid && getParentCall.TryInvoke())
+                {
+                    parent = getParentCall.GetObjectResult();
+                }
+            }
+
+            if (parent == null || !parent.IsValid)
+            {
+                break;
+            }
+
+            if (parent.GetClass()?.FindFunction("AddChildToCanvas") != null)
+            {
+                return (parent, cursor);
+            }
+
+            cursor = parent;
+        }
+
+        var directCanvas = dialogue.GetObjectProperty("CanvasPanel_0");
+        if (directCanvas != null && directCanvas.IsValid &&
+            directCanvas.GetClass()?.FindFunction("AddChildToCanvas") != null)
+        {
+            return (directCanvas, responseBox);
+        }
+
+        return (null, responseBox);
+    }
+
+    private static void RefreshReplyCanvasLayout(UObject dialogue, UObject widget, float yOffsetPx)
+    {
+        var slot = widget.GetObjectProperty("Slot");
+        if (slot == null || !slot.IsValid)
+        {
+            return;
+        }
+
+        var (_, canvasChild) = ResolveEnclosingCanvasAndChild(dialogue);
+        var refSlot = (canvasChild ?? ResolvePlayerResponseBox(dialogue))?.GetObjectProperty("Slot");
+        ConfigureCanvasSlotLayout(slot, refSlot, yOffsetPx);
+    }
+
     private static bool TryAttachReplyWidget(UObject dialogue, UObject widget, float yOffsetPx)
     {
-        var canvasPanel = dialogue.GetObjectProperty("CanvasPanel_0");
+        var (canvasPanel, canvasChild) = ResolveEnclosingCanvasAndChild(dialogue);
         if (canvasPanel != null && canvasPanel.IsValid)
         {
             UObject? slot = null;
@@ -954,8 +1036,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 
             if (slot != null && slot.IsValid)
             {
-                var playerResponseBox = ResolvePlayerResponseBox(dialogue);
-                var refSlot = playerResponseBox?.GetObjectProperty("Slot");
+                var refSlot = (canvasChild ?? ResolvePlayerResponseBox(dialogue))?.GetObjectProperty("Slot");
                 ConfigureCanvasSlotLayout(slot, refSlot, yOffsetPx);
             }
 
@@ -1046,6 +1127,11 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
 
         if (hasAnchors)
         {
+            if (Math.Abs(anchors.Minimum.Y - anchors.Maximum.Y) > 0.001f)
+            {
+                anchors.Maximum.Y = anchors.Minimum.Y;
+            }
+
             using var call = UFunctionCall.Create(targetSlot, "SetAnchors");
             if (call.IsValid)
             {
@@ -1073,19 +1159,34 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
 
         bool setSizeViaFunc = false;
-        UeVector2D targetSize = baseSize;
-        if (baseSize.X > 1f)
+        float rowHeight = baseSize.Y is > 1f and <= 64f ? baseSize.Y : ReplyRowHeightPx;
+        float width = baseSize.X > 80f ? Math.Min(baseSize.X, MaxButtonWidthPx) : MaxButtonWidthPx;
+        var targetSize = new UeVector2D(width, rowHeight);
+        using (var call = UFunctionCall.Create(targetSlot, "SetSize"))
         {
-            float rowHeight = baseSize.Y is > 1f and <= 64f ? baseSize.Y : ReplyRowHeightPx;
-            targetSize = new UeVector2D(baseSize.X, rowHeight);
-            using var call = UFunctionCall.Create(targetSlot, "SetSize");
             if (call.IsValid)
             {
                 setSizeViaFunc = call.Set("InSize", targetSize).Set("Size", targetSize).TryInvoke();
             }
         }
 
-        if ((!setPosViaFunc || (baseSize.X > 1f && !setSizeViaFunc)) && hasLayoutData)
+        using (var autoCall = UFunctionCall.Create(targetSlot, "SetAutoSize"))
+        {
+            if (autoCall.IsValid)
+            {
+                autoCall.Set<byte>("InbAutoSize", 0).TryInvoke();
+            }
+        }
+
+        using (var zCall = UFunctionCall.Create(targetSlot, "SetZOrder"))
+        {
+            if (zCall.IsValid)
+            {
+                zCall.Set("InZOrder", 12).TryInvoke();
+            }
+        }
+
+        if ((!setPosViaFunc || !setSizeViaFunc) && hasLayoutData)
         {
             var layoutCopy = refLayoutData;
             layoutCopy.Offsets.Left = targetPos.X;
@@ -1097,6 +1198,30 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             }
 
             targetSlot.TrySetProperty("LayoutData", layoutCopy);
+        }
+    }
+
+    private static void SetCustomReplyHighlight(nint widgetPtr, bool highlighted)
+    {
+        if (widgetPtr == 0)
+        {
+            return;
+        }
+
+        var widget = new UObject(widgetPtr);
+        if (!widget.IsValid)
+        {
+            return;
+        }
+
+        byte vis = highlighted ? SlateVisibilityHitTestInvisible : SlateVisibilityHidden;
+        foreach (string decoProp in ReplyDecorativeSubWidgets)
+        {
+            var deco = widget.GetObjectProperty(decoProp);
+            if (deco != null && deco.IsValid)
+            {
+                TrySetWidgetVisibility(deco, vis);
+            }
         }
     }
 
@@ -1127,7 +1252,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             var deco = widget.GetObjectProperty(decoProp);
             if (deco != null && deco.IsValid)
             {
-                TrySetWidgetVisibility(deco, SlateVisibilityHitTestInvisible);
+                TrySetWidgetVisibility(deco, SlateVisibilityHidden);
             }
         }
 
@@ -1415,6 +1540,8 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
         }
     }
 
+    private nint _hoveredCustomWidgetPtr;
+
     private void OnReplyButtonHovered(UFunctionHookContext ctx)
     {
         try
@@ -1425,15 +1552,24 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             }
 
             bool isCustomWidget;
+            nint previousHover;
             lock (_gate)
             {
                 isCustomWidget = _customWidgetHandlers.ContainsKey(ctx.UObject)
                     || _injectedByWidget.ContainsKey(ctx.UObject);
+                previousHover = _hoveredCustomWidgetPtr;
+                _hoveredCustomWidgetPtr = isCustomWidget ? ctx.UObject : 0;
+            }
+
+            if (previousHover != 0 && previousHover != ctx.UObject)
+            {
+                SetCustomReplyHighlight(previousHover, false);
             }
 
             if (isCustomWidget)
             {
                 ctx.SkipOriginal = true;
+                SetCustomReplyHighlight(ctx.UObject, true);
             }
         }
         catch (Exception ex)
@@ -1454,6 +1590,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             var widgetsToRemove = new List<nint>();
             lock (_gate)
             {
+                _hoveredCustomWidgetPtr = 0;
                 if (_injectedWidgets.Remove(ctx.UObject, out var legacyList))
                 {
                     foreach (var (_, widgetPtr) in legacyList)
