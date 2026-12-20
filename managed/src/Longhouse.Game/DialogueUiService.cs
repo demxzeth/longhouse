@@ -873,13 +873,32 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             return false;
         }
 
-        string combined = string.IsNullOrWhiteSpace(title)
-            ? (message ?? string.Empty)
-            : $"{title}: {message}";
+        float safeDuration = Math.Max(0.5f, durationSeconds);
+        string headline = title ?? string.Empty;
+        string body = message ?? string.Empty;
+        string combined = string.IsNullOrWhiteSpace(headline) ? body : $"{headline}: {body}";
 
-        var hud = UObject.Find("HUD_Player_C") ?? UObject.Find("UI_HUD_C");
+        // Resolve the live widget instance (not the UClass/CDO) so ProcessEvent lands on a real HUD.
+        var hud = GameObjectResolver.FindHudWidget();
         if (hud != null && hud.IsValid)
         {
+            // 2.7.x: CreateMiddleNotification(Headline, Text, Icon, BigIcon, Timeout, Sound).
+            using (var call = UFunctionCall.Create(hud, "CreateMiddleNotification"))
+            {
+                if (call.IsValid)
+                {
+                    call.SetString("NotificationHeadline", headline)
+                        .SetString("NotificationText", body)
+                        .Set<byte>("BigIcon", 0)
+                        .Set("NotificationTimeout", safeDuration);
+                    if (call.TryInvoke())
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // 2.1.x fallback.
             if (hud.InvokeWithFText("ShowNotification", combined) ||
                 hud.InvokeWithFText("AddNotification", combined))
             {
@@ -887,7 +906,7 @@ public sealed class DialogueUiService : IDialogueUiService, IDisposable
             }
         }
 
-        _logger.Info($"[HUD Toast ({durationSeconds:F1}s)] {combined}");
+        _logger.Info($"[HUD Toast ({safeDuration:F1}s)] {combined}");
         return true;
     }
 
@@ -1764,6 +1783,26 @@ public sealed class WorldSpeechBubbleService : IWorldSpeechBubbleService
             return false;
         }
 
+        // 2.7.x: the HUD owns the chatter widgets and exposes AddNPCsConversation(NPC, Text, IsQuest).
+        var hud = GameObjectResolver.FindHudWidget();
+        if (hud != null && hud.IsValid)
+        {
+            using (var call = UFunctionCall.Create(hud, "AddNPCsConversation"))
+            {
+                if (call.IsValid)
+                {
+                    call.SetObject("NPCReference", npcActorPtr)
+                        .SetString("Text", text)
+                        .Set<byte>("IsQuest", 0);
+                    if (call.TryInvoke())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2.1.x fallback: per-NPC UI_ChatterText widget.
         var chatter = ResolveChatterWidget(npc);
         if (chatter == null || !chatter.IsValid)
         {
@@ -1771,18 +1810,27 @@ public sealed class WorldSpeechBubbleService : IWorldSpeechBubbleService
         }
 
         float safeDuration = Math.Max(0.5f, durationSeconds);
+        bool hasDisplayDuration = chatter.GetClass()?.TryGetPropertyOffset("DisplayDuration", out _, out _) == true;
 
         var txtChatter = chatter.GetObjectProperty("txt_Chatter");
         if (txtChatter != null && txtChatter.IsValid && txtChatter.SetWidgetText(text) == LhStatus.Ok)
         {
-            chatter.TrySetProperty("DisplayDuration", safeDuration);
+            if (hasDisplayDuration)
+            {
+                chatter.TrySetProperty("DisplayDuration", safeDuration);
+            }
+
             DialogueUiService.TrySetWidgetVisibility(chatter, 0);
             return true;
         }
 
         if (chatter.SetWidgetText(text) == LhStatus.Ok)
         {
-            chatter.TrySetProperty("DisplayDuration", safeDuration);
+            if (hasDisplayDuration)
+            {
+                chatter.TrySetProperty("DisplayDuration", safeDuration);
+            }
+
             DialogueUiService.TrySetWidgetVisibility(chatter, 0);
             return true;
         }

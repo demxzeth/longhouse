@@ -214,7 +214,27 @@ public class UObject
 
     public bool TryFindDataTableRow(string rowName, out nint rowDataPtr, out nint rowUStruct)
     {
+        rowDataPtr = 0;
+        rowUStruct = 0;
+        if (!IsValid || string.IsNullOrWhiteSpace(rowName))
+        {
+            return false;
+        }
+
         var fname = FName.FindOrAdd(rowName, allowCreate: false);
+        if (!fname.IsNone && TryFindDataTableRow(fname, out rowDataPtr, out rowUStruct))
+        {
+            return true;
+        }
+
+        // GNames may store a row with different casing (e.g. 2.7.x `APPLE`).
+        // Ask the engine to resolve the canonical case-insensitive FName and retry.
+        fname = FName.FindOrAdd(rowName, allowCreate: true);
+        if (fname.IsNone)
+        {
+            return false;
+        }
+
         return TryFindDataTableRow(fname, out rowDataPtr, out rowUStruct);
     }
 

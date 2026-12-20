@@ -1,12 +1,12 @@
 # Getting Started with Longhouse (Medieval Dynasty)
 
-This guide covers installing **Longhouse** into **Medieval Dynasty** (Unreal Engine 4.27, Windows x64) and creating your first C# (.NET 8) mod.
+This guide covers installing **Longhouse** into **Medieval Dynasty** (Unreal Engine 4.27, Windows x64) and creating your first C# (.NET 8) mod. Longhouse **v0.2.0** supports both **Medieval Dynasty 2.1.1.2** and **2.7.0.5** with a single build.
 
 ---
 
 ## 1. Prerequisites
 
-- **Medieval Dynasty** (Steam, GOG, or Epic — Win64).
+- **Medieval Dynasty** (Steam, GOG, or Epic — Win64), version **2.1.1.2** or **2.7.0.5** (both verified live with Longhouse v0.2.0).
 - **.NET 8.0 Runtime / SDK** installed on Windows (required by `hostfxr` to host `Longhouse.Runtime.dll`).
 - For building mods from source: **Visual Studio 2022** / **JetBrains Rider** / **VS Code** + **.NET 8.0 SDK**.
 
@@ -41,7 +41,7 @@ Longhouse deploys alongside `Medieval_Dynasty-Win64-Shipping.exe` (typically `<G
 
 If you built Longhouse from source, you can stage and deploy everything in one command:
 ```powershell
-powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release -GameBinDir "Y:\Medieval Dynasty\Medieval_Dynasty\Binaries\Win64"
+powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release -GameBinDir "<GameDir>\Medieval_Dynasty\Binaries\Win64"
 ```
 
 ### Verifying Installation
@@ -114,7 +114,7 @@ Every mod requires a `mod.json` manifest in `<GameDir>\Medieval_Dynasty\Binaries
   "dependencies": [
     {
       "id": "longhouse.sample-mod",
-      "versionRange": ">=0.1.0",
+      "versionRange": ">=0.2.0",
       "optional": true
     }
   ],
@@ -198,4 +198,5 @@ Launch the game and open **«Моды»** in the Main Menu to see your mod and i
 - [Modding API Reference](modding-api.md) — `IMod`, `EventBus`, `ISaveSessionService`, `IGameLifecycleService` (`CurrentMinute`, `NewCampaignStartedEvent`, enriched `SaveLoadedEvent` / `SaveSavingEvent`), `[UFunctionHook]`, `IModSettingsService`, UE 4.27 reflection, and all **14** `Longhouse.Game` domain services (including `INpcInventoryService`).
 - [Building an LLM / AI NPC Dialogue Mod](llm-npc-mod-guide.md) — end-to-end walkthrough for `UI_Dialogue_C` and `Longhouse.Game`.
 - [UMG Mod Menu Architecture (RU)](../modding/umg-mod-menu.md) — Deep dive into Medieval Dynasty's vanilla UMG prefabs.
+- [v0.2.0 Medieval Dynasty 2.7.0.5 Compatibility (RU)](../releases/v0.2.0-medieval-dynasty-2705-compatibility.md) — Dual-version (2.1.1.2 + 2.7.0.5) release notes.
 - [v0.1.0 Live-Game Fixes & New APIs (RU)](../releases/v0.1.0-live-game-fixes-and-api.md) — Release notes for `v0.1.0` fixes and API additions.

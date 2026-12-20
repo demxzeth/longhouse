@@ -157,6 +157,72 @@ public sealed class GameServicesTests
     }
 
     [Fact]
+    public void ItemCatalogService_LiveRows_AdoptCanonicalCasingAndRemapLegacyRows()
+    {
+        var catalog = new ItemCatalogService();
+        catalog.ApplyLiveRows(new[] { "APPLE", "Stick", "Rock", "Coin", "Log", "RoastedMeat" });
+
+        var apple = catalog.FindByNameOrAlias("Apple");
+        Assert.NotNull(apple);
+        Assert.Equal("APPLE", apple!.RowName);
+        Assert.Equal("Apple", apple.DisplayName);
+        Assert.Equal("Food", apple.Category); // seeded metadata preserved across casing change
+        Assert.Equal("APPLE", catalog.FindByRowName("apple")?.RowName);
+
+        // 2.7.x renamed Stone -> Rock; legacy aliases follow the live row.
+        Assert.Null(catalog.FindByRowName("Stone"));
+        var stone = catalog.FindByNameOrAlias("Stone");
+        Assert.NotNull(stone);
+        Assert.Equal("Rock", stone!.RowName);
+        Assert.Equal("Rock", catalog.FindByNameOrAlias("stones")?.RowName);
+        Assert.Equal("Rock", catalog.FindByRowName("rock")?.RowName);
+
+        // Unknown live rows are added as basic definitions.
+        Assert.Equal("Rock", catalog.FindByNameOrAlias("Rock")?.RowName);
+        Assert.Equal("DataTable", stone.Category);
+        Assert.True(catalog.IsRemappedLegacyRow("Stone"));
+        Assert.True(catalog.IsRemappedLegacyRow("stone"));
+        Assert.False(catalog.IsRemappedLegacyRow("Rock"));
+
+        // Legacy 2.1.x table keeps `Stone` as a real row and must not remap.
+        var legacyCatalog = new ItemCatalogService();
+        legacyCatalog.ApplyLiveRows(new[] { "Apple", "Stick", "Stone", "Coin", "Log" });
+        Assert.Equal("Stone", legacyCatalog.FindByRowName("Stone")?.RowName);
+        Assert.Null(legacyCatalog.FindByRowName("Rock"));
+        Assert.False(legacyCatalog.IsRemappedLegacyRow("Stone"));
+        Assert.Equal("Stone", legacyCatalog.FindByNameOrAlias("Rock")?.RowName); // seeded alias preserved
+        Assert.Equal("Apple", legacyCatalog.FindByRowName("Apple")?.RowName); // no forced casing rewrite
+    }
+
+    [Fact]
+    public void VillageService_WorkSlotOccupancy_ReadsIsOccupiedAtOffset16()
+    {
+        var slot = new byte[224];
+        Assert.False(VillageService.IsWorkSlotOccupied(slot));
+
+        slot[VillageService.WorkSlotIsOccupiedOffset] = 1;
+        Assert.True(VillageService.IsWorkSlotOccupied(slot));
+
+        Assert.False(VillageService.IsWorkSlotOccupied(new byte[16]));
+        Assert.False(VillageService.IsWorkSlotOccupied(ReadOnlySpan<byte>.Empty));
+    }
+
+    [Fact]
+    public void VillageService_ConditionPercent_ScalesFractionAndPassesPercentThrough()
+    {
+        // Undamaged buildings read 1 / 1.0 in both game versions.
+        Assert.Equal(100f, VillageService.NormalizeConditionPercent(1f));
+        Assert.Equal(0f, VillageService.NormalizeConditionPercent(0f));
+        Assert.Equal(50f, VillageService.NormalizeConditionPercent(0.5f));
+        // Percent-scale values are passed through unchanged.
+        Assert.Equal(73f, VillageService.NormalizeConditionPercent(73f));
+        Assert.Equal(1.5f, VillageService.NormalizeConditionPercent(1.5f));
+        // Out-of-range values clamp.
+        Assert.Equal(100f, VillageService.NormalizeConditionPercent(250f));
+        Assert.Equal(0f, VillageService.NormalizeConditionPercent(-3f));
+    }
+
+    [Fact]
     public void AllGameServices_RegisterAndOperateSafely_WhenNativeRuntimeOffline()
     {
         NativeHostBridge.Reset();

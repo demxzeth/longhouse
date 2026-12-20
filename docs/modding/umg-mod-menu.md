@@ -55,7 +55,7 @@ Longhouse интегрирует меню модов непосредствен�
 
 ## 4. Регистрация настроек в C# (`IModSettingsService`)
 
-Сервис `IModSettingsService` (пространство имён `Longhouse.Butter`) доступен через `Context.Services` и автоматически пробрасывает настройки через C ABI v0.1.0 (`register_mod_bool_setting` / `register_mod_float_setting`) в нативное UMG-меню.
+Сервис `IModSettingsService` (пространство имён `Longhouse.Butter`) доступен через `Context.Services` и автоматически пробрасывает настройки через C ABI (`LH_ABI_VERSION = 0x00000100u`, без изменений в v0.2.0) в нативное UMG-меню.
 
 ### Методы `IModSettingsService`
 
@@ -158,3 +158,16 @@ public sealed class SampleModEntry : ModBase
 ```
 
 При изменении значения переключателя или ползунка в игре Longhouse вызывает переданный делегат `onChanged`, позволяя сразу обновить состояние мода и сохранить JSON-конфигурацию через `Config.Save(_config)`.
+
+---
+
+## 5. Совместимость с Medieval Dynasty 2.7.0.5 (v0.2.0)
+
+UMG-меню модов и кнопка **«Моды»** проверены вживую на обеих поддерживаемых версиях игры — **2.1.1.2** и **2.7.0.5** — одной и той же сборкой Longhouse v0.2.0 (кнопка якорится над `UI_SocialPanel` главного меню, экран `UI_OptionsVerticalMenu_C` открывается и закрывается штатно).
+
+Особенности версии 2.7.0.5, учтённые в нативном ядре:
+
+- **XeSS Frame Generation и resize:** игра меняет размер back-буферов через `IDXGISwapChain3::ResizeBuffers1` (слот 39 vtable), минуя классический `ResizeBuffers` (слот 13). Longhouse перехватывает оба слота и освобождает свои D3D11On12 RT-представления перед resize, иначе DXGI возвращает `DXGI_ERROR_INVALID_CALL`.
+- **Живой HUD:** тосты и всплывающие реплики в 2.7.x выводятся через живой виджет `UI_HUD_C` (`CreateMiddleNotification` / `AddNPCsConversation`), а не через `HUD_Player_C`; список доступных UMG-классов при этом пишется в `Longhouse\Logs\umg_dump.txt` как и раньше.
+
+Подробности по совместимости обеих версий игры — в [заметках о релизе v0.2.0](../releases/v0.2.0-medieval-dynasty-2705-compatibility.md).

@@ -7,9 +7,20 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <sstream>
 #include <unordered_map>
 
 namespace longhouse {
+
+namespace {
+
+std::string format_address(const char* label, uintptr_t address) {
+    std::ostringstream oss;
+    oss << label << " = 0x" << std::hex << std::uppercase << address;
+    return oss.str();
+}
+
+} // namespace
 
 std::string FNameEntry::to_string() const {
     const uint16_t len = Header.Len;
@@ -95,7 +106,12 @@ bool UE5Context::initialize_from_process() {
     if (auto cached = addr_lib.get_address("GNames"); cached != 0) {
         gnames_ = reinterpret_cast<FNamePool*>(cached);
     } else {
+        // 2.1.1.2 (UE 4.27.2): static-local FNamePool initializer followed by `movups xmm0, ...` (0F 10).
         uintptr_t hit = scan_module(nullptr, "48 8D 0D ? ? ? ? E8 ? ? ? ? C6 05 ? ? ? ? 01 0F 10");
+        if (!hit) {
+            // 2.7.0.5 (UE 4.27): same GetGlobalNames static-local initializer, followed by `movaps xmm0, ...` (0F 28).
+            hit = scan_module(nullptr, "48 8D 0D ? ? ? ? E8 ? ? ? ? C6 05 ? ? ? ? 01 0F 28");
+        }
         if (!hit) {
             hit = scan_module(nullptr, "48 8D 05 ? ? ? ? EB 16 48 8D 0D");
         }
@@ -125,6 +141,13 @@ bool UE5Context::initialize_from_process() {
             process_event_addr_ = pe_addr;
         }
     }
+
+    Logger::instance().log(
+        LH_LOG_INFO,
+        "UE5",
+        format_address("GObjects", reinterpret_cast<uintptr_t>(gobjects_)) + ", " +
+            format_address("GNames", reinterpret_cast<uintptr_t>(gnames_)) + ", " +
+            format_address("ProcessEvent", process_event_addr_));
 
     return gobjects_ != nullptr && gnames_ != nullptr && process_event_addr_ != 0;
 }
@@ -176,6 +199,25 @@ UObject* UE5Context::find_object(std::string_view full_name) const {
         UObject* obj = get_object_by_index(i);
         if (obj && get_object_full_name(obj) == full_name) {
             return obj;
+        }
+    }
+
+    // Also accept the path form without the leading class name
+    // (e.g. "/Game/.../DT_ListOfItems.DT_ListOfItems"). The game's full-name
+    // format prepends the class name ("DataTable /Game/..."), and callers
+    // historically passed only the path. Both forms resolve here on 2.1.x and 2.7.x.
+    if (full_name.find(' ') == std::string_view::npos) {
+        for (int32_t i = 0; i < count; ++i) {
+            UObject* obj = get_object_by_index(i);
+            if (!obj) continue;
+            std::string path;
+            for (const UObject* outer = obj->OuterPrivate; outer != nullptr; outer = outer->OuterPrivate) {
+                path = get_object_name(outer) + "." + path;
+            }
+            path += get_object_name(obj);
+            if (path == full_name) {
+                return obj;
+            }
         }
     }
     return nullptr;

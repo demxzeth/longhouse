@@ -17,7 +17,18 @@ internal static class GameObjectResolver
     public const string WeatherManagerClassName = "BP_WeatherManager_C";
     public const string VillageManagerClassName = "BP_VillageManager_C";
     public const string NpcBaseClassName = "BP_NPC_C";
+
+    /// <summary>Legacy (Medieval Dynasty 2.1.x) building base class.</summary>
     public const string BuildingBaseClassName = "BP_MasterBuild_C";
+
+    /// <summary>Medieval Dynasty 2.7.x building base class.</summary>
+    public const string BuildingBaseClassNameNew = "BP_MasterBuilding_C";
+
+    private static readonly string[] BuildingBaseClassNames =
+    {
+        BuildingBaseClassNameNew,
+        BuildingBaseClassName
+    };
 
     /// <summary>
     /// Returns <c>true</c> if the given <see cref="UObject"/> is Medieval Dynasty's menu/init pawn
@@ -166,6 +177,13 @@ internal static class GameObjectResolver
         => FindFirstLiveInstance(WeatherManagerClassName)
            ?? FindFirstLiveInstance("BP_Weather_C");
 
+    /// <summary>
+    /// Resolves the live HUD widget (<c>UI_HUD_C</c> in 2.7.x, <c>HUD_Player_C</c> in 2.1.x).
+    /// </summary>
+    public static UObject? FindHudWidget()
+        => UWorldQuery.FindFirstLiveInstance("UI_HUD_C", persistentLevelOnly: false)
+           ?? UWorldQuery.FindFirstLiveInstance("HUD_Player_C", persistentLevelOnly: false);
+
     public static UObject? FindVillageManager()
         => FindFirstLiveInstance(VillageManagerClassName)
            ?? FindFirstLiveInstance("BP_SystemsManager_C");
@@ -187,6 +205,24 @@ internal static class GameObjectResolver
         }
 
         return UWorldQuery.FindLiveInstances(className, persistentLevelOnly);
+    }
+
+    /// <summary>
+    /// Returns live building actors, supporting both the legacy <c>BP_MasterBuild_C</c> base class
+    /// (Medieval Dynasty 2.1.x) and the newer <c>BP_MasterBuilding_C</c> base class (2.7.x).
+    /// </summary>
+    public static IReadOnlyList<UObject> FindLiveBuildings(bool persistentLevelOnly = true)
+    {
+        foreach (string className in BuildingBaseClassNames)
+        {
+            var instances = FindLiveInstances(className, persistentLevelOnly);
+            if (instances.Count > 0)
+            {
+                return instances;
+            }
+        }
+
+        return Array.Empty<UObject>();
     }
 
     public static GameVector3 GetActorLocation(UObject? actor)

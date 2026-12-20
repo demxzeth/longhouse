@@ -1,12 +1,12 @@
 # Быстрый старт: Longhouse для Medieval Dynasty
 
-Это руководство описывает установку **Longhouse** в **Medieval Dynasty** (Unreal Engine 4.27, Windows x64) и создание первого мода на C# (.NET 8).
+Это руководство описывает установку **Longhouse** в **Medieval Dynasty** (Unreal Engine 4.27, Windows x64) и создание первого мода на C# (.NET 8). Longhouse **v0.2.0** поддерживает **Medieval Dynasty 2.1.1.2** и **2.7.0.5** одной сборкой.
 
 ---
 
 ## 1. Требования
 
-- **Medieval Dynasty** (Steam, GOG или Epic — Win64).
+- **Medieval Dynasty** (Steam, GOG или Epic — Win64), версия **2.1.1.2** или **2.7.0.5** (обе проверены вживую с Longhouse v0.2.0).
 - Установленный **.NET 8.0 Runtime / SDK** для Windows (необходим `hostfxr` для запуска `Longhouse.Runtime.dll`).
 - Для разработки модов: **Visual Studio 2022** / **JetBrains Rider** / **VS Code** + **.NET 8.0 SDK**.
 
@@ -41,7 +41,7 @@
 
 При сборке Longhouse из исходников всё можно развернуть одной командой:
 ```powershell
-powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release -GameBinDir "Y:\Medieval Dynasty\Medieval_Dynasty\Binaries\Win64"
+powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release -GameBinDir "<ПапкаИгры>\Medieval_Dynasty\Binaries\Win64"
 ```
 
 ### Проверка установки
@@ -114,7 +114,7 @@ powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration
   "dependencies": [
     {
       "id": "longhouse.sample-mod",
-      "versionRange": ">=0.1.0",
+      "versionRange": ">=0.2.0",
       "optional": true
     }
   ],
@@ -198,4 +198,5 @@ dotnet build -c Release
 - [Справочник Modding API](modding-api.md) — `IMod`, `EventBus`, `ISaveSessionService`, `IGameLifecycleService` (`CurrentMinute`, `NewCampaignStartedEvent`, обогащённые `SaveLoadedEvent` / `SaveSavingEvent`), `[UFunctionHook]`, `IModSettingsService`, рефлексия UE 4.27 и **14** доменных сервисов `Longhouse.Game` (включая `INpcInventoryService`).
 - [Создание мода с LLM / AI-диалогами NPC](llm-npc-mod-guide.md) — пошаговый гайд для `UI_Dialogue_C` и `Longhouse.Game`.
 - [Архитектура UMG-меню модов](../modding/umg-mod-menu.md) — подробности интеграции с ванильным UI Medieval Dynasty.
+- [Совместимость с Medieval Dynasty 2.7.0.5 (v0.2.0)](../releases/v0.2.0-medieval-dynasty-2705-compatibility.md) — релизные заметки v0.2.0 для обеих версий игры (2.1.1.2 + 2.7.0.5).
 - [Исправления для живой игры и новые API (v0.1.0)](../releases/v0.1.0-live-game-fixes-and-api.md) — сводка фиксов и новых API для `v0.1.0`.

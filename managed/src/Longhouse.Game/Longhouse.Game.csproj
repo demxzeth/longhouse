@@ -6,6 +6,9 @@
     <NoWarn>$(NoWarn);1591</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Longhouse.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\Longhouse.Core\Longhouse.Core.csproj" />
     <ProjectReference Include="..\Longhouse.Butter\Longhouse.Butter.csproj" />
     <ProjectReference Include="..\Longhouse.UE5\Longhouse.UE5.csproj" />

@@ -2,23 +2,23 @@
 
 **English** | [Русский](README.ru.md)
 
-**Documentation:** **English** ([Getting Started](docs/en/getting-started.md) · [Modding API](docs/en/modding-api.md) · [LLM NPC Mod Guide](docs/en/llm-npc-mod-guide.md) · [v0.1.0 Live Fixes & API (RU)](docs/releases/v0.1.0-live-game-fixes-and-api.md)) | **Русский** ([Быстрый старт](docs/ru/getting-started.md) · [Modding API](docs/ru/modding-api.md) · [LLM-диалоги NPC](docs/ru/llm-npc-mod-guide.md) · [UMG-меню модов](docs/modding/umg-mod-menu.md) · [Релиз v0.1.0](docs/releases/v0.1.0-platform-upgrade.md) · [Исправления и API v0.1.0](docs/releases/v0.1.0-live-game-fixes-and-api.md))
+**Documentation:** **English** ([Getting Started](docs/en/getting-started.md) · [Modding API](docs/en/modding-api.md) · [LLM NPC Mod Guide](docs/en/llm-npc-mod-guide.md) · [v0.2.0 Medieval Dynasty 2.7.0.5 Compatibility (RU)](docs/releases/v0.2.0-medieval-dynasty-2705-compatibility.md) · [v0.1.0 Live Fixes & API (RU)](docs/releases/v0.1.0-live-game-fixes-and-api.md)) | **Русский** ([Быстрый старт](docs/ru/getting-started.md) · [Modding API](docs/ru/modding-api.md) · [LLM-диалоги NPC](docs/ru/llm-npc-mod-guide.md) · [UMG-меню модов](docs/modding/umg-mod-menu.md) · [Релиз v0.2.0: совместимость с 2.7.0.5](docs/releases/v0.2.0-medieval-dynasty-2705-compatibility.md) · [Релиз v0.1.0](docs/releases/v0.1.0-platform-upgrade.md) · [Исправления и API v0.1.0](docs/releases/v0.1.0-live-game-fixes-and-api.md))
 
-**Longhouse** is an open-source, hybrid C++20 + .NET 8 modding framework and SDK for **Medieval Dynasty** (verified on **Medieval Dynasty 2.1.1.2**, Unreal Engine 4.27.2 Win64 — Steam, GOG, and Epic; UE5 compatibility is experimental/planned).
+**Longhouse** is an open-source, hybrid C++20 + .NET 8 modding framework and SDK for **Medieval Dynasty** (verified on **Medieval Dynasty 2.1.1.2** and **2.7.0.5**, Unreal Engine 4.27 Win64 — Steam, GOG, and Epic; UE5 compatibility is experimental/planned). **v0.2.0 keeps both game versions working with a single build** — all 2.7.0.5 renames are handled by backward-compatible fallbacks, and the native C ABI (`LH_ABI_VERSION = 0x00000100u`, `LhHostApi` = 464 bytes / 57 pointers) is unchanged from v0.1.0.
 
-> **v0.1.0 Component Status:** Core native proxy (`dwmapi.dll` with statically linked `MinHook`), `ProcessEvent` hooking, vanilla UMG Mod Menu / MCM, `ManagedPatchRegistry` (`IManagedPatchBackend`), `IModSettingsService`, `IGameThreadDispatcher`, `ITextInputService`, `ISaveSessionService`, `UFunctionCall`, `UWorldQuery`, `Longhouse.Game` domain SDK (**14 services**), and offline `SdkDumper` (`umg_dump.txt` → C#) are verified. Ships with **zero third-party managed DLLs** (pure `Longhouse.*.dll`). `DumpLiveClasses` is **alpha** (`TODO - Coop`: Co-Op multiplayer networking is planned for a future release). See [v0.1.0 Platform Upgrade Notes (RU)](docs/releases/v0.1.0-platform-upgrade.md) and [v0.1.0 Live-Game Fixes & New APIs (RU)](docs/releases/v0.1.0-live-game-fixes-and-api.md).
+> **v0.2.0 Component Status:** Core native proxy (`dwmapi.dll` with statically linked `MinHook`), `ProcessEvent` hooking, vanilla UMG Mod Menu / MCM, `ManagedPatchRegistry` (`IManagedPatchBackend`), `IModSettingsService`, `IGameThreadDispatcher`, `ITextInputService`, `ISaveSessionService`, `UFunctionCall`, `UWorldQuery`, `Longhouse.Game` domain SDK (**14 services**), and offline `SdkDumper` (`umg_dump.txt` → C#) are verified live on **both 2.1.1.2 and 2.7.0.5**. Ships with **zero third-party managed DLLs** (pure `Longhouse.*.dll`). `DumpLiveClasses` is **alpha** (`TODO - Coop`: Co-Op multiplayer networking is planned for a future release). See [v0.2.0 Compatibility Notes (RU)](docs/releases/v0.2.0-medieval-dynasty-2705-compatibility.md), [v0.1.0 Platform Upgrade Notes (RU)](docs/releases/v0.1.0-platform-upgrade.md) and [v0.1.0 Live-Game Fixes & New APIs (RU)](docs/releases/v0.1.0-live-game-fixes-and-api.md).
 
 Inspired by Bannerlord's **BUTR / ButterLib / Harmony** ecosystem, Longhouse pairs a lightweight native `dwmapi.dll` proxy and UE4.27+/UE5 hooking core with a modern C# (.NET 8) mod loader, shared services, two-level patching, and dynamic/typed reflection.
 
 ---
 
-## Installation (`v0.1.0`)
+## Installation (`v0.2.0`)
 
 1. **Install Prerequisites (Windows x64):**
    - [.NET 8.0 Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0) (required by `hostfxr` to load `Longhouse.Runtime.dll`).
    - [Visual C++ Redistributable (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 2. **Copy Longhouse into your Medieval Dynasty `Binaries\Win64` folder:**
-   Extract the Longhouse `v0.1.0` release (or `dist/` from a local build) into `<GameDir>\Medieval_Dynasty\Binaries\Win64\` alongside `Medieval_Dynasty-Win64-Shipping.exe`:
+   Extract the Longhouse `v0.2.0` release (or `dist/` from a local build) into `<GameDir>\Medieval_Dynasty\Binaries\Win64\` alongside `Medieval_Dynasty-Win64-Shipping.exe`:
    ```text
    <GameDir>\Medieval_Dynasty\Binaries\Win64\
    ├── Medieval_Dynasty-Win64-Shipping.exe
@@ -43,7 +43,7 @@ Inspired by Bannerlord's **BUTR / ButterLib / Harmony** ecosystem, Longhouse pai
    - Deploys as `dwmapi.dll` alongside the game executable, forwarding standard DWM exports to `%SystemRoot%\System32\dwmapi.dll`.
    - Safely initializes outside the `DllMain` loader lock, resolves `GObjects` (`FUObjectArray`), `FNamePool` (`GNames`), and `UObject::ProcessEvent` via IDA-style AOB pattern scanning, and hosts the .NET 8 runtime via `hostfxr`.
 2. **C ABI Boundary (`native/include/longhouse/abi.h` ↔ `Longhouse.Interop`):**
-   - Versioned, blittable C ABI (`LH_ABI_VERSION = 0x00000100u`, v0.1.0, `LhHostApi` = `464` bytes / `57` function pointers) exchanging `LhHostApi` and `Longhouse.Runtime.Bootstrap` entry points.
+   - Versioned, blittable C ABI (`LH_ABI_VERSION = 0x00000100u`, unchanged in v0.2.0, `LhHostApi` = `464` bytes / `57` function pointers) exchanging `LhHostApi` and `Longhouse.Runtime.Bootstrap` entry points.
 3. **Two-Level Patching (`Longhouse.Patching`):**
    - **UE4.27+ / UE5 Native Level:** `[UFunctionHook]` (`Prefix` / `Postfix` via `UObject::ProcessEvent`; `Finalizer` is managed/test-only), plus native address detours.
    - **Managed Level:** Harmony-style managed-to-managed patching for mod interoperability.
@@ -75,10 +75,11 @@ Longhouse/
 │   │   └── llm-npc-mod-guide.md        # Гайд по LLM / AI-диалогам NPC (Русский)
 │   ├── architecture/
 │   │   ├── ADR-001-hybrid-runtime.md   # Hybrid architecture decision record
-│   │   └── native-managed-abi.md       # Exact C ABI contract (v0.1.0)
+│   │   └── native-managed-abi.md       # Exact C ABI contract (ABI v0.1.0, retained in v0.2.0)
 │   ├── modding/
 │   │   └── umg-mod-menu.md             # Vanilla UMG Mod Menu & IModSettingsService guide
 │   └── releases/
+│       ├── v0.2.0-medieval-dynasty-2705-compatibility.md   # Medieval Dynasty 2.7.0.5 compatibility, dual-version support (RU)
 │       ├── v0.1.0-platform-upgrade.md          # Wave 1 + Wave 2 platform upgrade changelog (RU)
 │       └── v0.1.0-live-game-fixes-and-api.md   # Live-game fixes & new SDK APIs (RU)
 ├── native/                             # C++20 native core & dwmapi.dll proxy
@@ -137,7 +138,7 @@ After building both `native/` and `managed/`, use `managed/tools/deploy.ps1` to 
 powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release
 
 # Stage into ./dist/ AND deploy directly to the game folder
-powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release -GameBinDir "Y:\Medieval Dynasty\Medieval_Dynasty\Binaries\Win64"
+powershell -ExecutionPolicy Bypass -File managed/tools/deploy.ps1 -Configuration Release -GameBinDir "<GameDir>\Medieval_Dynasty\Binaries\Win64"
 ```
 
 This produces the runtime layout required alongside `Medieval_Dynasty-Win64-Shipping.exe`:

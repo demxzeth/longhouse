@@ -13,7 +13,7 @@ public sealed class ModManifest
     public string Name { get; set; } = string.Empty;
 
     [JsonPropertyName("version")]
-    public string Version { get; set; } = "0.1.0";
+    public string Version { get; set; } = "0.2.0";
 
     [JsonPropertyName("author")]
     public string? Author { get; set; }

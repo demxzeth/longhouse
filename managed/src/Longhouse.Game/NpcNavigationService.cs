@@ -302,8 +302,8 @@ public sealed class NpcNavigationService : INpcNavigationService
 
         string needle = nameOrQuery.Trim();
 
-        // 1. Live player village buildings (BP_MasterBuild_C)
-        foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
+        // 1. Live player village buildings (BP_MasterBuilding_C in 2.7.x, BP_MasterBuild_C in 2.1.x)
+        foreach (var building in GameObjectResolver.FindLiveBuildings())
         {
             string bName = GetBuildingDisplayName(building);
             if (bName.Contains(needle, StringComparison.OrdinalIgnoreCase))

@@ -2,7 +2,7 @@
 
 - **Header:** `native/include/longhouse/abi.h`
 - **Managed Counterpart:** `managed/src/Longhouse.Interop`
-- **ABI Version:** `LH_ABI_VERSION` = `0x00000100u` (v0.1.0)
+- **ABI Version:** `LH_ABI_VERSION` = `0x00000100u` (introduced in v0.1.0, retained unchanged in v0.2.0)
 - **Target:** Windows x64 (`Win64`), C linkage (`extern "C"`), UTF-8 null-terminated strings (`const char*` / `char*`).
 
 ---

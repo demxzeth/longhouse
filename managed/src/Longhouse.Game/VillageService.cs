@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using Longhouse.Interop;
 using Longhouse.UE5;
 
@@ -67,24 +69,32 @@ public sealed class VillageService : IVillageService
         }
 
         var villageMgr = GameObjectResolver.FindVillageManager();
-        string villageName = villageMgr != null && villageMgr.TryGetStringProperty("VillageName", out var vn)
-            ? vn
-            : "Player Village";
+        string villageName = ResolveVillageName(villageMgr);
         float rep = villageMgr != null && villageMgr.TryGetProperty<int>("DynastyReputation", out int dr) ? dr : 0f;
-        int tax = villageMgr != null && villageMgr.TryGetProperty<int>("TaxToPay", out int tx) ? Math.Max(0, tx) : 0;
+        int tax = ResolveTaxOwed(villageMgr);
 
-        var liveBuildings = GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName);
+        var liveBuildings = GameObjectResolver.FindLiveBuildings();
         var buildingInfos = new List<VillageBuildingInfo>(liveBuildings.Count);
         foreach (var b in liveBuildings)
         {
-            string name = b.TryGetStringProperty("BuildingName", out var bn) && !string.IsNullOrEmpty(bn)
-                ? bn
-                : b.GetName();
+            string name = ResolveBuildingName(b);
             string type = b.GetClass()?.GetName() ?? "Building";
-            int workers = b.TryGetProperty<int>("AssignedWorkersCount", out int w) ? Math.Max(0, w) : 0;
-            int maxWorkers = b.TryGetProperty<int>("MaxWorkers", out int mw) ? Math.Max(0, mw) : 0;
+            var (workers, maxWorkers) = ResolveBuildingWorkerCounts(b);
             string focus = b.TryGetStringProperty("ProductionFocus", out var pf) ? pf : string.Empty;
-            float cond = b.TryGetProperty<float>("Condition", out float hp) ? Math.Clamp(hp, 0f, 100f) : 100f;
+            float cond;
+            if (b.TryGetProperty<float>("Condition", out float hp))
+            {
+                cond = NormalizeConditionPercent(hp);
+            }
+            else if (b.TryGetProperty<float>("condition", out float newCond))
+            {
+                // 2.7.x stores building condition as a 0..1 fraction in lowercase `condition`.
+                cond = NormalizeConditionPercent(newCond);
+            }
+            else
+            {
+                cond = 100f;
+            }
 
             buildingInfos.Add(new VillageBuildingInfo(
                 b.Address,
@@ -102,6 +112,10 @@ public sealed class VillageService : IVillageService
         {
             pop = Math.Max(0, p);
         }
+        else if (villageMgr != null && villageMgr.TryGetProperty<int>("Population", out int newP))
+        {
+            pop = Math.Max(0, newP);
+        }
         else
         {
             foreach (var npc in GameObjectResolver.FindLiveInstances(GameObjectResolver.NpcBaseClassName))
@@ -113,14 +127,249 @@ public sealed class VillageService : IVillageService
             }
         }
 
+        int buildingCount = buildingInfos.Count;
+        if (buildingCount == 0 && villageMgr != null && villageMgr.IsValid
+            && villageMgr.TryGetProperty<int>("NumberOfBuildings", out int nb))
+        {
+            buildingCount = Math.Max(0, nb);
+        }
+
         return new VillageOverviewSnapshot(
             villageName,
             pop,
-            buildingInfos.Count,
+            buildingCount,
             rep,
             tax,
             buildingInfos);
     }
+
+    /// <summary>
+    /// Reads the player village name from legacy string properties or the 2.7.x
+    /// <c>VillageNameData</c> struct (<c>ST_VillageNameSettings</c>, whose
+    /// <c>Name</c> field is an <c>FString</c> at offset 0).
+    /// </summary>
+    private static string ResolveVillageName(UObject? villageMgr)
+    {
+        if (villageMgr != null && villageMgr.IsValid)
+        {
+            foreach (string prop in VillageNamePropertyNames)
+            {
+                if (villageMgr.TryGetStringProperty(prop, out var value) && !string.IsNullOrWhiteSpace(value))
+                {
+                    return value.Trim();
+                }
+            }
+
+            if (TryResolveVillageNameFromStruct(villageMgr, out var structuredName))
+            {
+                return structuredName;
+            }
+        }
+
+        return "Player Village";
+    }
+
+    /// <summary>
+    /// Safely attempts to read the village name from <c>VillageNameData</c>.
+    /// </summary>
+    private static bool TryResolveVillageNameFromStruct(UObject villageMgr, out string name)
+    {
+        name = string.Empty;
+        if (villageMgr == null || !villageMgr.IsValid)
+        {
+            return false;
+        }
+
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return false;
+        }
+
+        if (!villageMgr.TryGetProperty<VillageNameDataRaw>("VillageNameData", out var raw))
+        {
+            return false;
+        }
+
+        string? value = TryReadProcessUtf16(raw.NameData, raw.NameNum, raw.NameMax);
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        name = value.Trim();
+        return true;
+    }
+
+    /// <summary>
+    /// Reads a UTF-16 string from an <c>FString</c> field in the local process,
+    /// validating the pointer and length first. Uses <c>ReadProcessMemory</c> so
+    /// an invalid pointer simply fails instead of raising an access violation.
+    /// </summary>
+    internal static string? TryReadProcessUtf16(nint dataPtr, int numIncludingNull, int maxCapacity)
+    {
+        if (dataPtr == 0 || numIncludingNull <= 0 || numIncludingNull > 4096 || maxCapacity < numIncludingNull)
+        {
+            return null;
+        }
+
+        int byteCount = numIncludingNull * 2;
+        var buffer = new byte[byteCount];
+        try
+        {
+            if (!ReadProcessMemory(GetCurrentProcess(), dataPtr, buffer, (nuint)byteCount, out nuint bytesRead) || bytesRead == 0)
+            {
+                return null;
+            }
+
+            int usable = (int)Math.Min((ulong)bytesRead, (ulong)byteCount);
+            usable &= ~1;
+            int charCount = usable / 2;
+            while (charCount > 0 && buffer[(charCount * 2) - 1] == 0 && buffer[(charCount * 2) - 2] == 0)
+            {
+                charCount--;
+            }
+
+            return charCount > 0 ? Encoding.Unicode.GetString(buffer, 0, charCount * 2) : null;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReadProcessMemory(
+        IntPtr hProcess,
+        nint lpBaseAddress,
+        [Out] byte[] lpBuffer,
+        nuint nSize,
+        out nuint lpNumberOfBytesRead);
+
+    /// <summary>
+    /// Raw 32-byte view over <c>ST_VillageNameSettings</c> (2.7.x):
+    /// <c>FString Name</c> at offset 0, <c>float Scale</c>, <c>FVector2D MapLocation</c>.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VillageNameDataRaw
+    {
+        public nint NameData;
+        public int NameNum;
+        public int NameMax;
+        public float Scale;
+        public float MapX;
+        public float MapY;
+        public uint Padding;
+    }
+
+    private static int ResolveTaxOwed(UObject? villageMgr)
+    {
+        if (villageMgr == null || !villageMgr.IsValid)
+        {
+            return 0;
+        }
+
+        if (villageMgr.TryGetProperty<int>("TaxToPay", out int legacyTax))
+        {
+            return Math.Max(0, legacyTax);
+        }
+
+        float total = 0f;
+        if (villageMgr.TryGetProperty<float>("CurrentTax", out float current))
+        {
+            total += current;
+        }
+
+        if (villageMgr.TryGetProperty<float>("DebtTax", out float debt))
+        {
+            total += debt;
+        }
+
+        return total > 0f ? (int)MathF.Round(total) : 0;
+    }
+
+    private static string ResolveBuildingName(UObject building)
+    {
+        foreach (string prop in BuildingNamePropertyNames)
+        {
+            if (building.TryGetStringProperty(prop, out var value) && !string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        string fallback = building.GetName();
+        return string.IsNullOrWhiteSpace(fallback) ? "Building" : fallback;
+    }
+
+    /// <summary>
+    /// Offset of <c>ST_SlotSettings.IsOccupied</c> (bool) inside each <c>WorkSlots</c> element
+    /// on 2.7.x (element size 224 bytes).
+    /// </summary>
+    internal const int WorkSlotIsOccupiedOffset = 16;
+
+    /// <summary>
+    /// Reads assigned/max worker counts from legacy scalar properties or, on 2.7.x, from the
+    /// <c>WorkSlots</c> array (<c>ST_SlotSettings</c> elements with <c>IsOccupied</c> at offset 16).
+    /// </summary>
+    internal static (int Workers, int MaxWorkers) ResolveBuildingWorkerCounts(UObject building)
+    {
+        int workers = building.TryGetProperty<int>("AssignedWorkersCount", out int w) ? Math.Max(0, w) : -1;
+        int maxWorkers = building.TryGetProperty<int>("MaxWorkers", out int mw) ? Math.Max(0, mw) : -1;
+        if (workers >= 0 && maxWorkers >= 0)
+        {
+            return (workers, maxWorkers);
+        }
+
+        int slotCount = building.GetArrayCount("WorkSlots");
+        if (slotCount > 0 &&
+            building.TryGetArrayElementInfo("WorkSlots", out int elementSize, out _) &&
+            elementSize > WorkSlotIsOccupiedOffset)
+        {
+            if (maxWorkers < 0)
+            {
+                maxWorkers = slotCount;
+            }
+
+            if (workers < 0)
+            {
+                int occupied = 0;
+                for (int i = 0; i < slotCount; i++)
+                {
+                    byte[]? raw = building.ReadArrayElementRaw("WorkSlots", i);
+                    if (raw != null && IsWorkSlotOccupied(raw))
+                    {
+                        occupied++;
+                    }
+                }
+
+                workers = occupied;
+            }
+        }
+
+        return (Math.Max(0, workers), Math.Max(0, maxWorkers));
+    }
+
+    /// <summary>
+    /// Building condition is a 0..1 fraction in both supported game versions
+    /// (2.1.x <c>Condition</c> = <c>1</c> for undamaged buildings, 2.7.x lowercase
+    /// <c>condition</c> = <c>1.0</c>/<c>0.0</c>); percent-scale values pass through.
+    /// </summary>
+    internal static float NormalizeConditionPercent(float raw)
+    {
+        float scaled = raw >= 0f && raw <= 1.0001f ? raw * 100f : raw;
+        return Math.Clamp(scaled, 0f, 100f);
+    }
+
+    internal static bool IsWorkSlotOccupied(ReadOnlySpan<byte> slotBytes)
+        => slotBytes.Length > WorkSlotIsOccupiedOffset && slotBytes[WorkSlotIsOccupiedOffset] != 0;
+
+    private static readonly string[] VillageNamePropertyNames = { "VillageName", "TownName" };
+
+    private static readonly string[] BuildingNamePropertyNames = { "CustomName", "BuildingName", "ID" };
 
     public bool AddDynastyReputation(float amount)
     {

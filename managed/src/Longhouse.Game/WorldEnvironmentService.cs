@@ -153,6 +153,7 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
 
     private static readonly string[] LiveSettlementClassNames =
     {
+        "BP_Marker_Village_C",
         "BP_Village_C",
         "BP_Settlement_C",
         "BP_VillageMarker_C"
@@ -300,7 +301,7 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
         float maxRadiusCm = maxRadiusMeters * 100f;
         float maxRadiusCmSq = maxRadiusCm * maxRadiusCm;
 
-        // 1) Check player village buildings (BP_MasterBuild_C)
+        // 1) Check player village buildings (BP_MasterBuilding_C in 2.7.x, BP_MasterBuild_C in 2.1.x)
         var buildings = cache.PlayerBuildings;
         for (int i = 0; i < buildings.Length; i++)
         {
@@ -357,7 +358,7 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
     private static SettlementCacheSnapshot BuildSettlementCache(DateTime now, ILogger? logger = null)
     {
         var buildings = new List<CachedBuildingPos>();
-        foreach (var building in GameObjectResolver.FindLiveInstances(GameObjectResolver.BuildingBaseClassName))
+        foreach (var building in GameObjectResolver.FindLiveBuildings())
         {
             if (UWorldQuery.TryGetActorLocation(building, out var bPos))
             {

@@ -243,17 +243,22 @@ std::atomic<ID3D12CommandQueue*> g_captured_d3d12_queue{nullptr};
 
 using PresentFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT);
 using ResizeBuffersFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using ResizeBuffers1Fn = HRESULT(__stdcall*)(
+    IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 using Present1Fn = HRESULT(__stdcall*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ExecuteCommandListsFn = void(__stdcall*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 PresentFn g_orig_present = nullptr;
 ResizeBuffersFn g_orig_resize = nullptr;
+ResizeBuffers1Fn g_orig_resize1 = nullptr;
 Present1Fn g_orig_present1 = nullptr;
 ExecuteCommandListsFn g_orig_execute_cmd_lists = nullptr;
 
 thread_local bool g_in_present = false;
 std::atomic<bool> g_logged_present_entry{false};
 std::atomic<bool> g_logged_present1_entry{false};
+std::atomic<bool> g_logged_resize_entry{false};
+std::atomic<bool> g_logged_resize1_entry{false};
 std::atomic<bool> g_logged_device_check{false};
 std::atomic<bool> g_logged_pipeline_status{false};
 std::atomic<bool> g_umg_dump_done{false};
@@ -1332,8 +1337,32 @@ HRESULT __stdcall resize_buffers_detour(
     UINT height,
     DXGI_FORMAT new_format,
     UINT swapchain_flags) {
+    if (!g_logged_resize_entry.exchange(true)) {
+        Logger::instance().info("Overlay", "Entered IDXGISwapChain::ResizeBuffers (slot 13).");
+    }
     release_rtv();
     return g_orig_resize(swap_chain, buffer_count, width, height, new_format, swapchain_flags);
+}
+
+HRESULT __stdcall resize_buffers1_detour(
+    IDXGISwapChain3* swap_chain,
+    UINT buffer_count,
+    UINT width,
+    UINT height,
+    DXGI_FORMAT new_format,
+    UINT swapchain_flags,
+    const UINT* creation_node_mask,
+    IUnknown* const* present_queue) {
+    if (!g_logged_resize1_entry.exchange(true)) {
+        Logger::instance().info("Overlay", "Entered IDXGISwapChain3::ResizeBuffers1 (slot 39).");
+    }
+    // UE 4.27 + XeSS Frame Generation (Medieval Dynasty 2.7.0.5) resizes through
+    // IDXGISwapChain3::ResizeBuffers1, which bypasses the ResizeBuffers detour.
+    // Our wrapped D3D11On12 back-buffer references must be released here too,
+    // otherwise DXGI fails the resize with DXGI_ERROR_INVALID_CALL.
+    release_rtv();
+    return g_orig_resize1(
+        swap_chain, buffer_count, width, height, new_format, swapchain_flags, creation_node_mask, present_queue);
 }
 
 } // namespace
@@ -1406,11 +1435,16 @@ bool OverlayManager::initialize() {
     void** vtable = *reinterpret_cast<void***>(dummy_sc);
     g_swapchain_vtable = vtable;
 
-    // Query IDXGISwapChain1 to verify Present1 (slot 22) is present
+    // Query IDXGISwapChain1 / IDXGISwapChain3 to verify Present1 (slot 22) and ResizeBuffers1 (slot 39) are present
     IDXGISwapChain1* dummy_sc1 = nullptr;
     bool has_sc1 = SUCCEEDED(dummy_sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&dummy_sc1))) && dummy_sc1;
     if (dummy_sc1) {
         dummy_sc1->Release();
+    }
+    IDXGISwapChain3* dummy_sc3 = nullptr;
+    bool has_sc3 = SUCCEEDED(dummy_sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&dummy_sc3))) && dummy_sc3;
+    if (dummy_sc3) {
+        dummy_sc3->Release();
     }
 
     dummy_sc->Release();
@@ -1425,17 +1459,22 @@ bool OverlayManager::initialize() {
     if (has_sc1) {
         ok_p1 = patch_vtable_slot(vtable, 22, reinterpret_cast<void*>(&present1_detour), reinterpret_cast<void**>(&g_orig_present1));
     }
+    bool ok_r1 = false;
+    if (has_sc3) {
+        ok_r1 = patch_vtable_slot(vtable, 39, reinterpret_cast<void*>(&resize_buffers1_detour), reinterpret_cast<void**>(&g_orig_resize1));
+    }
 
     initialized_ = ok_p;
     if (initialized_) {
-        char msg[160]{};
+        char msg[192]{};
         std::snprintf(
             msg,
             sizeof(msg),
-            "DXGI vtable hooks installed (Present=%d, ResizeBuffers=%d, Present1=%d).",
+            "DXGI vtable hooks installed (Present=%d, ResizeBuffers=%d, Present1=%d, ResizeBuffers1=%d).",
             ok_p ? 1 : 0,
             ok_r ? 1 : 0,
-            ok_p1 ? 1 : 0);
+            ok_p1 ? 1 : 0,
+            ok_r1 ? 1 : 0);
         Logger::instance().info("Overlay", msg);
     } else {
         Logger::instance().error("Overlay", "Failed to patch DXGI SwapChain vtable.");
@@ -1490,6 +1529,10 @@ void OverlayManager::shutdown() {
         if (g_orig_resize) {
             patch_vtable_slot(g_swapchain_vtable, 13, reinterpret_cast<void*>(g_orig_resize), nullptr);
             g_orig_resize = nullptr;
+        }
+        if (g_orig_resize1) {
+            patch_vtable_slot(g_swapchain_vtable, 39, reinterpret_cast<void*>(g_orig_resize1), nullptr);
+            g_orig_resize1 = nullptr;
         }
         if (g_orig_present1) {
             patch_vtable_slot(g_swapchain_vtable, 22, reinterpret_cast<void*>(g_orig_present1), nullptr);

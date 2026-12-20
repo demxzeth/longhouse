@@ -1007,6 +1007,15 @@ UObject* get_kismet_text_library_cdo() {
     return s_ktl_cdo;
 }
 
+bool seh_invoke_process_event_safe(UE5Context& ue, UObject* obj, UFunction* fn, void* params) {
+    __try {
+        ue.invoke_process_event(obj, fn, params);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 int32_t api_ftext_to_string(const void* ftext_ptr, char* out_utf8, int32_t buffer_size) {
     if (!ftext_ptr) {
         return LH_ERR_INVALID_ARG;
@@ -1032,7 +1041,13 @@ int32_t api_ftext_to_string(const void* ftext_ptr, char* out_utf8, int32_t buffe
         params.data() + prop_in->Offset_Internal,
         ftext_ptr,
         static_cast<size_t>(prop_in->ElementSize));
-    ue.invoke_process_event(ktl_cdo, fn_conv, params.data());
+
+    // Converting an arbitrary/malformed FText (e.g. read from an unknown struct
+    // layout) can dereference an invalid shared pointer inside engine code.
+    // Guard the engine call so bad input returns an error instead of crashing.
+    if (!seh_invoke_process_event_safe(ue, ktl_cdo, fn_conv, params.data())) {
+        return LH_ERR_INTERNAL;
+    }
 
     struct UeFString {
         const wchar_t* Data;

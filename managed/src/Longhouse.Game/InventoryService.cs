@@ -418,23 +418,7 @@ public sealed class InventoryService : IInventoryService
         }
 
         string trimmed = itemRowNameOrAlias.Trim();
-        string canonical = ResolveCanonicalRowName(_catalog, trimmed);
-
-        if (TryFindItemCount(inv, canonical, _catalog, out int count))
-        {
-            if (count > 0 || string.Equals(canonical, trimmed, StringComparison.OrdinalIgnoreCase))
-            {
-                return count;
-            }
-        }
-
-        if (!string.Equals(canonical, trimmed, StringComparison.OrdinalIgnoreCase) &&
-            TryFindItemCount(inv, trimmed, _catalog, out int aliasCount))
-        {
-            return aliasCount;
-        }
-
-        return 0;
+        return TryFindItemCount(inv, trimmed, _catalog, out int count) ? count : 0;
     }
 
     public bool TryGiveItemToPlayer(string itemRowNameOrAlias, int count = 1)
@@ -460,7 +444,20 @@ public sealed class InventoryService : IInventoryService
         }
         else
         {
+            // AddItemToInventory_BPI has no return value; verify the stack count actually
+            // grew. On 2.7.x the function silently ignores rows missing from
+            // DT_ListOfItems (e.g. legacy `Stone` stacks from 2.1.x saves).
+            int before = -1;
+            if (TryFindItemCount(inv, canonical, _catalog, out int knownBefore))
+            {
+                before = knownBefore;
+            }
+
             added = TryGiveItemOnComponent(inv, canonical, count, condition: 100f, freshness: 100f, notify: true);
+            if (added && before >= 0)
+            {
+                added = TryFindItemCount(inv, canonical, _catalog, out int after) && after > before;
+            }
         }
 
         if (added)
@@ -493,7 +490,19 @@ public sealed class InventoryService : IInventoryService
         }
         else
         {
+            // RemoveItemFromInventory_ForTransfer is void on 2.7.x and can silently do
+            // nothing for rows missing from DT_ListOfItems; verify the count decreased.
+            int before = -1;
+            if (TryFindItemCount(inv, canonical, _catalog, out int knownBefore))
+            {
+                before = knownBefore;
+            }
+
             removed = TryTakeItemOnComponent(inv, canonical, count, notify: true);
+            if (removed && before >= 0)
+            {
+                removed = TryFindItemCount(inv, canonical, _catalog, out int after) && after < before;
+            }
         }
 
         if (removed)
@@ -700,9 +709,27 @@ public sealed class InventoryService : IInventoryService
             return false;
         }
 
+        int sourceBefore = -1;
+        if (!isCoin && TryFindItemCount(sourceInv, transferItemId, _catalog, out int sourceCount))
+        {
+            sourceBefore = sourceCount;
+        }
+
         if (!TryTakeItemOnComponent(sourceInv, transferItemId, transferUnits, notify: true))
         {
             return false;
+        }
+
+        if (sourceBefore >= 0 &&
+            (!TryFindItemCount(sourceInv, transferItemId, _catalog, out int sourceAfter) || sourceAfter >= sourceBefore))
+        {
+            return false;
+        }
+
+        int targetBefore = -1;
+        if (!isCoin && TryFindItemCount(targetInv, transferItemId, _catalog, out int targetCount))
+        {
+            targetBefore = targetCount;
         }
 
         bool gave = TryGiveItemOnComponent(targetInv, transferItemId, transferUnits, condition: 100f, freshness: 100f, notify: true);
@@ -710,6 +737,11 @@ public sealed class InventoryService : IInventoryService
         {
             string altCoinId = string.Equals(transferItemId, "Coin", StringComparison.OrdinalIgnoreCase) ? "Coins" : "Coin";
             gave = TryGiveItemOnComponent(targetInv, altCoinId, transferUnits, condition: 100f, freshness: 100f, notify: true);
+        }
+
+        if (gave && !isCoin && targetBefore >= 0)
+        {
+            gave = TryFindItemCount(targetInv, transferItemId, _catalog, out int targetAfter) && targetAfter > targetBefore;
         }
 
         if (!gave)
@@ -807,22 +839,58 @@ public sealed class InventoryService : IInventoryService
                     .SetFName("ItemName", canonical);
                 if (call.TryInvoke())
                 {
-                    bool hasFound = fn.TryGetPropertyOffset("Found", out _, out int foundSize) && foundSize == 1;
-                    bool foundFlag = !hasFound || (call.TryGetResult<byte>(out byte fb, "Found") && fb != 0);
-
-                    if (TryReadIntParam(fn, call, "Count", out int fnCount) ||
-                        TryReadIntParam(fn, call, "TotalCount", out fnCount) ||
-                        TryReadIntParam(fn, call, "ItemCount", out fnCount))
+                    // 2.1.x exposes `Found`, 2.7.x renamed it to lowercase `found`.
+                    bool hasFound = fn.TryGetPropertyOffset("found", out _, out int foundSize) && foundSize == 1;
+                    string foundParam = "found";
+                    if (!hasFound)
                     {
-                        count = foundFlag ? Math.Max(0, fnCount) : 0;
-                        return true;
+                        hasFound = fn.TryGetPropertyOffset("Found", out _, out foundSize) && foundSize == 1;
+                        foundParam = "Found";
                     }
 
-                    if (hasFound && !foundFlag)
+                    bool foundFlag = !hasFound || (call.TryGetResult<byte>(out byte fb, foundParam) && fb != 0);
+
+                    if (foundFlag)
+                    {
+                        int fnCount = 0;
+                        if (TryReadIntParam(fn, call, "Count", out fnCount) ||
+                            TryReadIntParam(fn, call, "TotalCount", out fnCount) ||
+                            TryReadIntParam(fn, call, "ItemCount", out fnCount))
+                        {
+                            count = Math.Max(0, fnCount);
+
+                            // Legacy 2.1.x stacks (e.g. `Stone`) may still exist beside the
+                            // renamed 2.7.x row (`Rock`). Count both when queried by legacy name.
+                            if (!string.Equals(canonical, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                                catalog is ItemCatalogService catalogImpl &&
+                                catalogImpl.IsRemappedLegacyRow(trimmed))
+                            {
+                                var legacyStacks = ReadInventoryStacksCore(inv, catalog, out bool stacksReadable, forceEquipped: false);
+                                if (stacksReadable)
+                                {
+                                    foreach (var stack in legacyStacks)
+                                    {
+                                        if (string.Equals(stack.RowName, trimmed, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            count += stack.Count;
+                                        }
+                                    }
+                                }
+                            }
+
+                            return true;
+                        }
+                    }
+                    else if (!hasFound)
                     {
                         count = 0;
                         return true;
                     }
+
+                    // 2.7.x: the native lookup reports `found=false` for stacks whose
+                    // row is absent from DT_ListOfItems (for example legacy `Stone`
+                    // stacks carried over from 2.1.x saves). Fall through to the
+                    // direct Inventory_New map scan so such stacks are still counted.
                 }
             }
         }
@@ -867,7 +935,10 @@ public sealed class InventoryService : IInventoryService
         {
             if (call.IsValid)
             {
-                call.SetFName("ItemId", itemId)
+                // 2.7.x added a leading `Server` flag. Unknown parameters are ignored by
+                // UFunctionCall, so this stays compatible with the 2.1.x signature.
+                call.Set<byte>("Server", 1)
+                    .SetFName("ItemId", itemId)
                     .Set("Count", count)
                     .Set<byte>("PassCondition", 1)
                     .Set("CurrentHP", condition)
@@ -875,7 +946,9 @@ public sealed class InventoryService : IInventoryService
                     .Set("Freshness", freshness)
                     .Set<byte>("DisplayNotification", (byte)(notify ? 1 : 0))
                     .Set<byte>("UpdateInventory", 1)
-                    .Set<byte>("CountAsPickUp", 1);
+                    .Set<byte>("CountAsPickUp", 1)
+                    .Set("NotificationDelay", 0f)
+                    .Set("AddedAtIndex", 0);
                 if (call.TryInvoke())
                 {
                     return true;
@@ -901,8 +974,10 @@ public sealed class InventoryService : IInventoryService
             {
                 call.Set("Count", count)
                     .Set<byte>("ShouldSpawn", 0)
+                    .Set<byte>("UseCustomTransformForSpawn", 0)
                     .Set<byte>("DisplayNotification", (byte)(notify ? 1 : 0))
                     .Set<byte>("UpdateInventory", 1)
+                    .Set("NotificationDelay", 0f)
                     .SetFName("ItemName", itemId)
                     .SetFName("ItemId", itemId);
                 if (call.TryInvoke())
