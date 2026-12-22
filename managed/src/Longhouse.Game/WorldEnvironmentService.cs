@@ -336,6 +336,26 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
     }
 
     /// <summary>
+    /// Converts raw temperature values from Medieval Dynasty <c>BP_WeatherManager_C</c>
+    /// to Celsius. In UE4/2.7.0.5 <c>WorldTemperature</c> is stored in Kelvin
+    /// (e.g. <c>287.8 K</c> = <c>+14.65 °C</c>).
+    /// </summary>
+    public static float NormalizeTemperatureCelsius(float rawTemp)
+    {
+        if (!float.IsFinite(rawTemp))
+        {
+            return 16f;
+        }
+
+        if (rawTemp > 150f && rawTemp < 400f)
+        {
+            return rawTemp - 273.15f;
+        }
+
+        return rawTemp;
+    }
+
+    /// <summary>
     /// Classifies raw weather parameters (Medieval Dynasty 2.7.0.5 <c>BP_WeatherManager_C</c>)
     /// into a high-level <see cref="WeatherKind"/>.
     /// </summary>
@@ -402,15 +422,19 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
                 float temp = 16f;
                 if (weatherMgr.TryGetProperty<float>("WorldTemperature", out float wt) && float.IsFinite(wt))
                 {
-                    temp = wt;
+                    temp = NormalizeTemperatureCelsius(wt);
                 }
                 else if (weatherMgr.TryGetProperty<int>("WorldTemperatureRep", out int wtr))
                 {
-                    temp = wtr;
+                    temp = NormalizeTemperatureCelsius(wtr);
+                }
+                else if (weatherMgr.TryGetProperty<float>("CurrentTemperature", out float ct) && float.IsFinite(ct))
+                {
+                    temp = NormalizeTemperatureCelsius(ct);
                 }
                 else if (weatherMgr.TryGetProperty<float>("Temperature", out float lt) && float.IsFinite(lt))
                 {
-                    temp = lt;
+                    temp = NormalizeTemperatureCelsius(lt);
                 }
 
                 float cloudDensity = weatherMgr.TryGetProperty<float>("CloudDensity", out float cd) && float.IsFinite(cd) ? cd : 0f;

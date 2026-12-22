@@ -363,6 +363,16 @@ public sealed class GameServicesTests
     }
 
     [Fact]
+    public void WorldEnvironmentService_NormalizeTemperatureCelsius_ConvertsKelvin()
+    {
+        Assert.Equal(14.65f, WorldEnvironmentService.NormalizeTemperatureCelsius(287.8f), precision: 2);
+        Assert.Equal(0f, WorldEnvironmentService.NormalizeTemperatureCelsius(273.15f), precision: 2);
+        Assert.Equal(16f, WorldEnvironmentService.NormalizeTemperatureCelsius(16f), precision: 2);
+        Assert.Equal(-5f, WorldEnvironmentService.NormalizeTemperatureCelsius(-5f), precision: 2);
+        Assert.Equal(16f, WorldEnvironmentService.NormalizeTemperatureCelsius(float.NaN), precision: 2);
+    }
+
+    [Fact]
     public void WorldEnvironmentService_ClassifyWeather_MapsAllConditions()
     {
         Assert.Equal(WeatherKind.Clear, WorldEnvironmentService.ClassifyWeather(false, 0f, 0.1f, 0.05f, 0.1f, 18f, Season.Summer));
