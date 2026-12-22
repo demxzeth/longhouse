@@ -355,8 +355,9 @@ public class ButterServicesTests
     {
         Assert.Equal(24, Marshal.SizeOf<StGameTime>());
 
-        // Verify sequential [Hour, Minute, Second, Season, Day, Year] layout via pinned int[] conversion
-        int[] raw = { 14, 35, 22, (int)Season.Autumn, 3, 5 };
+        // Verify sequential [Hour, Minute, Second, Day, Season, Year] layout via pinned int[] conversion
+        // Verified in Medieval Dynasty 2.7.0.5: e.g. Hour=14, Minute=35, Second=22, Day=4, Season=2 (Autumn), Year=4.
+        int[] raw = { 14, 35, 22, 4, (int)Season.Autumn, 4 };
         StGameTime fromPinned;
         fixed (int* ptr = raw)
         {
@@ -366,9 +367,9 @@ public class ButterServicesTests
         Assert.Equal(14, fromPinned.Hour);
         Assert.Equal(35, fromPinned.Minute);
         Assert.Equal(22, fromPinned.Second);
+        Assert.Equal(4, fromPinned.Day);
         Assert.Equal((int)Season.Autumn, fromPinned.Season);
-        Assert.Equal(3, fromPinned.Day);
-        Assert.Equal(5, fromPinned.Year);
+        Assert.Equal(4, fromPinned.Year);
         Assert.True(fromPinned.IsValid);
 
         // Also verify reverse memory layout back into int[]
@@ -561,5 +562,195 @@ public class ButterServicesTests
                 Directory.Delete(tempDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void WindowsAudioService_ScalePcm16_ScalesClampsAndMutesCleanly()
+    {
+        byte[] pcm = new byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(0, 2), 10000);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(2, 2), -10000);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(4, 2), short.MaxValue);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(6, 2), short.MinValue);
+
+        byte[] half = WindowsAudioService.ScalePcm16(pcm, 0.5f);
+        Assert.Equal(5000, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(half.AsSpan(0, 2)));
+        Assert.Equal(-5000, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(half.AsSpan(2, 2)));
+        Assert.Equal(16384, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(half.AsSpan(4, 2)));
+        Assert.Equal(-16384, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(half.AsSpan(6, 2)));
+
+        byte[] muted = WindowsAudioService.ScalePcm16(pcm, 0f);
+        Assert.All(muted, b => Assert.Equal(0, b));
+
+        // Volume > 1 clamps to 1.0 (no overflow/wrap)
+        byte[] clampedHigh = WindowsAudioService.ScalePcm16(pcm, 2.5f);
+        Assert.Equal(short.MaxValue, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(clampedHigh.AsSpan(4, 2)));
+        Assert.Equal(short.MinValue, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(clampedHigh.AsSpan(6, 2)));
+
+        // Volume < 0 clamps to 0.0 (silence)
+        byte[] clampedLow = WindowsAudioService.ScalePcm16(pcm, -1.0f);
+        Assert.All(clampedLow, b => Assert.Equal(0, b));
+    }
+
+    [Fact]
+    public void OverlayNotificationService_IsSafeNoOpWhenOffline()
+    {
+        NativeHostBridge.Reset();
+        var svc = new NativeOverlayNotificationService();
+        svc.ShowToast("hello", OverlayToastSeverity.Warning, 5f);
+        svc.SetBanner("banner", visible: true);
+        svc.ClearBanner();
+    }
+
+    [Fact]
+    public void WindowsAudioService_ScaleAndPanMonoToStereoPcm16_FollowsEqualPowerCurve()
+    {
+        byte[] mono = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(mono.AsSpan(0, 2), 10000);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(mono.AsSpan(2, 2), -10000);
+
+        // Center (pan = 0): L == R ~= 10000 * sqrt(2)/2 ~= 7071
+        byte[] center = WindowsAudioService.ScaleAndPanMonoToStereoPcm16(mono, volume: 1f, pan: 0f);
+        Assert.Equal(8, center.Length);
+        short cL = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(center.AsSpan(0, 2));
+        short cR = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(center.AsSpan(2, 2));
+        Assert.InRange(cL, 7065, 7075);
+        Assert.Equal(cL, cR);
+
+        // Hard left (pan = -1): L == 10000, R == 0
+        byte[] left = WindowsAudioService.ScaleAndPanMonoToStereoPcm16(mono, volume: 1f, pan: -1f);
+        Assert.Equal(10000, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(left.AsSpan(0, 2)));
+        Assert.Equal(0, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(left.AsSpan(2, 2)));
+
+        // Hard right (pan = +1) at half volume: L == 0, R == 5000
+        byte[] right = WindowsAudioService.ScaleAndPanMonoToStereoPcm16(mono, volume: 0.5f, pan: 1f);
+        Assert.Equal(0, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(right.AsSpan(0, 2)));
+        Assert.Equal(5000, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(right.AsSpan(2, 2)));
+
+        // Muted
+        byte[] muted = WindowsAudioService.ScaleAndPanMonoToStereoPcm16(mono, volume: 0f, pan: 0.3f);
+        Assert.All(muted, b => Assert.Equal(0, b));
+
+        // Out-of-range pan clamps cleanly
+        byte[] clamped = WindowsAudioService.ScaleAndPanMonoToStereoPcm16(mono, volume: 2f, pan: -5f);
+        Assert.Equal(10000, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(clamped.AsSpan(0, 2)));
+        Assert.Equal(0, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(clamped.AsSpan(2, 2)));
+    }
+
+    [Fact]
+    public void ModSettingsService_RegisterButton_WorksOfflineAndInvokesCallback()
+    {
+        NativeHostBridge.Reset();
+        var settings = new ModSettingsService();
+        int clicks = 0;
+
+        settings.RegisterButton("mod.btn", "ping", "Ping LLM", () => clicks++, category: "Tools", tooltip: "Checks connectivity");
+        var btn = Assert.Single(settings.GetButtonSettings("mod.btn"));
+        Assert.Equal("Ping LLM", btn.Label);
+        Assert.Equal("Tools", btn.Category);
+        Assert.Equal("Checks connectivity", btn.Tooltip);
+
+        Assert.True(settings.InvokeButton("mod.btn", "ping"));
+        Assert.Equal(1, clicks);
+        Assert.False(settings.InvokeButton("mod.btn", "missing"));
+    }
+
+    [Fact]
+    public void SharedButterWin32Helpers_AreSafeOfflineAndBuildValidWav()
+    {
+        using var audio = new WindowsAudioService();
+        using var mic = audio.CreateMicrophoneCapture();
+        Assert.False(mic.IsRecording);
+        Assert.Empty(mic.StopAndGetPcm());
+        Assert.Empty(mic.StopAndGetWav());
+        Assert.False(audio.PlayWavBytes(Array.Empty<byte>()));
+        Assert.False(audio.PlayWavBytes(new byte[16]));
+
+        byte[] wav = WindowsAudioService.BuildWavBytes(new byte[320], sampleRate: 16000, channels: 1);
+        Assert.Equal(44 + 320, wav.Length);
+        Assert.Equal("RIFF", System.Text.Encoding.ASCII.GetString(wav, 0, 4));
+        Assert.Equal("WAVE", System.Text.Encoding.ASCII.GetString(wav, 8, 4));
+
+        var hotkeys = new HotkeyService();
+        Assert.False(hotkeys.IsKeyDown(-1));
+        Assert.False(hotkeys.IsKeyDown(0));
+        Assert.False(hotkeys.IsComboDown(-1, requireAlt: true));
+
+        var textInput = new TextInputService();
+        Assert.False(textInput.IsKeyDown(-1));
+        Assert.False(textInput.IsKeyDown(0));
+        _ = textInput.GetGameWindowHandle();
+    }
+
+    [Fact]
+    public void GameLifecycleObserver_ResolveActiveSaveSlotCandidate_FiltersPlaceholderSaveName()
+    {
+        Assert.True(GameLifecycleObserver.IsPlaceholderSaveSlotName(null));
+        Assert.True(GameLifecycleObserver.IsPlaceholderSaveSlotName(""));
+        Assert.True(GameLifecycleObserver.IsPlaceholderSaveSlotName("None"));
+        Assert.True(GameLifecycleObserver.IsPlaceholderSaveSlotName("Save"));
+        Assert.True(GameLifecycleObserver.IsPlaceholderSaveSlotName("save"));
+        Assert.False(GameLifecycleObserver.IsPlaceholderSaveSlotName("MyVillage_1"));
+
+        // Placeholder gmSlot "Save" without Save.sav falls through to latest *.sav file
+        string? resolved = GameLifecycleObserver.ResolveActiveSaveSlotCandidate(
+            paramSlot: null,
+            gmSlot: "Save",
+            latestSaveFilePath: @"C:\Saves\Oxbow_Year3.sav",
+            findFileForSlot: _ => null,
+            out string? filePath);
+        Assert.Equal("Oxbow_Year3", resolved);
+        Assert.Equal(@"C:\Saves\Oxbow_Year3.sav", filePath);
+
+        // Real paramSlot wins over placeholder gmSlot and latest file
+        resolved = GameLifecycleObserver.ResolveActiveSaveSlotCandidate(
+            paramSlot: "ManualSlot_7",
+            gmSlot: "Save",
+            latestSaveFilePath: @"C:\Saves\Oxbow_Year3.sav",
+            findFileForSlot: slot => slot == "ManualSlot_7" ? @"C:\Saves\ManualSlot_7.sav" : null,
+            out filePath);
+        Assert.Equal("ManualSlot_7", resolved);
+        Assert.Equal(@"C:\Saves\ManualSlot_7.sav", filePath);
+
+        // Placeholder "Save" IS accepted if Save.sav actually exists on disk
+        resolved = GameLifecycleObserver.ResolveActiveSaveSlotCandidate(
+            paramSlot: null,
+            gmSlot: "Save",
+            latestSaveFilePath: @"C:\Saves\Other.sav",
+            findFileForSlot: slot => slot == "Save" ? @"C:\Saves\Save.sav" : null,
+            out filePath);
+        Assert.Equal("Save", resolved);
+        Assert.Equal(@"C:\Saves\Save.sav", filePath);
+
+        // When loading (allowLatestFileFallback: false), must NOT fall back to latest *.sav file on disk
+        resolved = GameLifecycleObserver.ResolveActiveSaveSlotCandidate(
+            paramSlot: null,
+            gmSlot: "Save",
+            latestSaveFilePath: @"C:\Saves\Autosave1_Label.sav",
+            findFileForSlot: _ => null,
+            out filePath,
+            allowLatestFileFallback: false);
+        Assert.Null(resolved);
+        Assert.Null(filePath);
+    }
+
+    [Fact]
+    public void ModSettingsService_StoresCategoryMetadata_AndOverlayModalIsSafeOffline()
+    {
+        NativeHostBridge.Reset();
+        var settings = new ModSettingsService();
+        settings.RegisterBool("mod.cat", "EnableFoo", "Enable Foo", true);
+        settings.SetSettingMetadata("mod.cat", "EnableFoo", "General", "Toggles foo behavior");
+
+        var meta = settings.GetSettingMetadata("mod.cat", "EnableFoo");
+        Assert.NotNull(meta);
+        Assert.Equal("General", meta!.Category);
+        Assert.Equal("Toggles foo behavior", meta.Tooltip);
+
+        var overlay = new NativeOverlayNotificationService();
+        overlay.ShowOrUpdateToast("k1", "Updated toast", OverlayToastSeverity.Info, 5f);
+        overlay.DismissToast("k1");
+        overlay.ShowModalWizard("welcome", "Welcome", new[] { "Page 1", "Page 2" }, "Start", "Close", _ => { });
+        overlay.CloseModal();
     }
 }

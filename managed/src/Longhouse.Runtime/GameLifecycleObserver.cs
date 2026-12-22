@@ -16,8 +16,8 @@ namespace Longhouse.Runtime;
 /// </summary>
 public sealed class GameLifecycleObserver : IDisposable
 {
-    private const float PollIntervalSeconds = 0.5f;
-    private const float SaveDirPollIntervalSeconds = 1.0f;
+    private const float PollIntervalSeconds = 1.5f;
+    private const int SaveDirPollIntervalMs = 1500;
     private static readonly TimeSpan SaveDebounceWindow = TimeSpan.FromSeconds(2.0);
     private static readonly TimeSpan PlayerSpawnSuppressWindow = TimeSpan.FromSeconds(3.0);
 
@@ -30,7 +30,7 @@ public sealed class GameLifecycleObserver : IDisposable
     private const string SaveDataFn = "Function /Game/Blueprints/GameModes/GM_MedievalDynasty.GM_MedievalDynasty_C:BPI_SaveData";
     private const string SaveSystemsFn = "Function /Game/Blueprints/Systems/BP_SystemsManager.BP_SystemsManager_C:SaveSystems";
 
-    // Loading hooks (Postfix)
+    // Loading hooks (Postfix / Prefix slot capture)
     private const string LoadGameFromSlotFn = "Function /Script/Engine.GameplayStatics.LoadGameFromSlot";
     private const string AsyncLoadGameFromSlotFn = "Function /Script/Engine.GameplayStatics.AsyncLoadGameFromSlot";
     private const string LoadGameFromSelectedSlotFn = "Function /Game/Blueprints/GameModes/GM_MedievalDynasty.GM_MedievalDynasty_C:BPI_LoadGameFromSelectedSlot";
@@ -38,6 +38,10 @@ public sealed class GameLifecycleObserver : IDisposable
     private const string OnSaveLoadFn = "Function /Game/Blueprints/GameModes/GM_MedievalDynasty.GM_MedievalDynasty_C:BPI_OnSaveLoad";
     private const string SaveLoadTasksEndFn = "Function /Game/Blueprints/GameModes/GM_MedievalDynasty.GM_MedievalDynasty_C:SaveLoadTasksEnd";
     private const string VillageLoadFinishFn = "Function /Game/Blueprints/Systems/Village_Manager/BP_VillageManager.BP_VillageManager_C:LoadSaveFileIntoSystem_OnFinish";
+    private const string StartMultiAndLoadGameFn = "Function /Game/Blueprints/GI_MedievalDynasty.GI_MedievalDynasty_C:StartMultiAndLoadGame_BPI";
+    private const string CreateSessionAndLoadGameFn = "Function /Game/Blueprints/GI_MedievalDynasty.GI_MedievalDynasty_C:CreateSessionAndLoadGame_BPI";
+    private const string VillageLoadIntoSystemFn = "Function /Game/Blueprints/Systems/BP_VillageManager.BP_VillageManager_C:LoadSaveFileIntoSystem";
+    private static readonly TimeSpan ExplicitLoadedSlotTtl = TimeSpan.FromSeconds(15);
 
     // New campaign hook (Postfix)
     private const string LoadNewGameMapsFn = "Function /Game/Blueprints/GameModes/GM_MedievalDynasty.GM_MedievalDynasty_C:LoadNewGameMaps";
@@ -59,14 +63,22 @@ public sealed class GameLifecycleObserver : IDisposable
     private readonly Dictionary<string, DateTime> _knownSaveFiles = new(StringComparer.OrdinalIgnoreCase);
 
     private float _elapsed;
-    private float _saveDirElapsed;
+    private System.Threading.Timer? _saveDirTimer;
+    private int _saveDirPollRunning;
+    private nint _cachedTimeMgrPtr;
+    private nint _cachedPcPtr;
     private bool _hasTimeBaseline;
+    private bool _hasEverHadTimeBaseline;
+    private bool _pendingTimeFollowupProbe;
+    private DateTime _timeProbeInitialUtc = DateTime.MinValue;
     private bool _hasSaveDirectoryBaseline;
     private int _lastYear;
     private int _lastSeason;
     private int _lastDay;
     private int _lastHour;
     private nint _lastPlayerPawnPtr;
+    private string? _lastExplicitLoadedSlotName;
+    private DateTime _lastExplicitLoadedSlotUtc = DateTime.MinValue;
     private DateTime _lastSaveSavingUtc = DateTime.MinValue;
     private DateTime _lastSaveLoadedUtc = DateTime.MinValue;
     private DateTime _lastNewCampaignUtc = DateTime.MinValue;
@@ -102,6 +114,24 @@ public sealed class GameLifecycleObserver : IDisposable
             return;
         }
 
+        _saveDirTimer?.Dispose();
+        _saveDirTimer = new System.Threading.Timer(_ =>
+        {
+            if (_disposed || Interlocked.Exchange(ref _saveDirPollRunning, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                PollSaveDirectory();
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _saveDirPollRunning, 0);
+            }
+        }, null, SaveDirPollIntervalMs, SaveDirPollIntervalMs);
+
         // Saving hooks (Prefix)
         TryRegisterHook(SaveGameToSlotFn, UFunctionHookPhase.Prefix, ctx => OnSaveHookPrefix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(SaveGameToSelectedSlotFn, UFunctionHookPhase.Prefix, ctx => OnSaveHookPrefix(ctx, isQuickOrAutoSave: false));
@@ -111,7 +141,11 @@ public sealed class GameLifecycleObserver : IDisposable
         TryRegisterHook(SaveDataFn, UFunctionHookPhase.Prefix, ctx => OnSaveHookPrefix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(SaveSystemsFn, UFunctionHookPhase.Prefix, ctx => OnSaveHookPrefix(ctx, isQuickOrAutoSave: false));
 
-        // Loading hooks (Postfix)
+        // Loading hooks (Prefix slot capture + Postfix)
+        TryRegisterHook(StartMultiAndLoadGameFn, UFunctionHookPhase.Prefix, OnExplicitLoadPrefix);
+        TryRegisterHook(StartMultiAndLoadGameFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
+        TryRegisterHook(CreateSessionAndLoadGameFn, UFunctionHookPhase.Prefix, OnExplicitLoadPrefix);
+        TryRegisterHook(CreateSessionAndLoadGameFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(LoadGameFromSlotFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(AsyncLoadGameFromSlotFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(LoadGameFromSelectedSlotFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
@@ -119,6 +153,7 @@ public sealed class GameLifecycleObserver : IDisposable
         TryRegisterHook(OnSaveLoadFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(SaveLoadTasksEndFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
         TryRegisterHook(VillageLoadFinishFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
+        TryRegisterHook(VillageLoadIntoSystemFn, UFunctionHookPhase.Postfix, ctx => OnLoadHookPostfix(ctx, isQuickOrAutoSave: false));
 
         // New campaign hook (Postfix)
         TryRegisterHook(LoadNewGameMapsFn, UFunctionHookPhase.Postfix, OnLoadNewGameMapsPostfix);
@@ -145,13 +180,6 @@ public sealed class GameLifecycleObserver : IDisposable
         if (_disposed || !NativeHostBridge.IsInitialized)
         {
             return;
-        }
-
-        _saveDirElapsed += deltaSeconds;
-        if (_saveDirElapsed >= SaveDirPollIntervalSeconds)
-        {
-            _saveDirElapsed = 0f;
-            PollSaveDirectory();
         }
 
         _elapsed += deltaSeconds;
@@ -256,35 +284,59 @@ public sealed class GameLifecycleObserver : IDisposable
     }
 
     public string? TryResolveActiveSaveSlot()
-        => TryResolveActiveSaveSlot(ctx: null, out _);
+        => TryResolveActiveSaveSlot(ctx: null, out _, forSave: false);
 
-    private string? TryResolveActiveSaveSlot(UFunctionHookContext? ctx, out string? resolvedFilePath)
+    public static bool IsPlaceholderSaveSlotName(string? slotName)
+    {
+        if (string.IsNullOrWhiteSpace(slotName))
+        {
+            return true;
+        }
+
+        string trimmed = slotName.Trim();
+        return string.Equals(trimmed, "None", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Save", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string? ResolveActiveSaveSlotCandidate(
+        string? paramSlot,
+        string? gmSlot,
+        string? latestSaveFilePath,
+        Func<string, string?> findFileForSlot,
+        out string? resolvedFilePath,
+        bool allowLatestFileFallback = true)
     {
         resolvedFilePath = null;
 
-        string? gmSlot = TryReadGameModeSlotName();
-        if (!string.IsNullOrWhiteSpace(gmSlot))
+        // 1. Prefer real hook parameter SlotName (ignore placeholder "Save" / "None").
+        if (!string.IsNullOrWhiteSpace(paramSlot))
         {
-            resolvedFilePath = TryFindSaveFilePathForSlot(gmSlot);
-            return gmSlot;
-        }
-
-        if (ctx != null)
-        {
-            string? paramSlot = TryReadFStringParam(ctx, "SlotName");
-            if (!string.IsNullOrWhiteSpace(paramSlot))
+            string trimmedParam = paramSlot.Trim();
+            string? paramFile = findFileForSlot(trimmedParam);
+            if (!IsPlaceholderSaveSlotName(trimmedParam) || !string.IsNullOrWhiteSpace(paramFile))
             {
-                string trimmed = paramSlot.Trim();
-                resolvedFilePath = TryFindSaveFilePathForSlot(trimmed);
-                return trimmed;
+                resolvedFilePath = paramFile;
+                return trimmedParam;
             }
         }
 
-        string? latestFile = TryGetLatestSaveFilePath();
-        if (!string.IsNullOrWhiteSpace(latestFile))
+        // 2. GameMode slot name (ignore placeholder "Save" unless a real Save.sav exists on disk).
+        if (!string.IsNullOrWhiteSpace(gmSlot))
         {
-            resolvedFilePath = latestFile;
-            string stem = Path.GetFileNameWithoutExtension(latestFile);
+            string trimmedGm = gmSlot.Trim();
+            string? gmFile = findFileForSlot(trimmedGm);
+            if (!IsPlaceholderSaveSlotName(trimmedGm) || !string.IsNullOrWhiteSpace(gmFile))
+            {
+                resolvedFilePath = gmFile;
+                return trimmedGm;
+            }
+        }
+
+        // 3. Fallback to most recently modified *.sav file stem (only allowed when saving!).
+        if (allowLatestFileFallback && !string.IsNullOrWhiteSpace(latestSaveFilePath))
+        {
+            resolvedFilePath = latestSaveFilePath;
+            string stem = Path.GetFileNameWithoutExtension(latestSaveFilePath);
             if (!string.IsNullOrWhiteSpace(stem))
             {
                 return stem;
@@ -292,6 +344,40 @@ public sealed class GameLifecycleObserver : IDisposable
         }
 
         return null;
+    }
+
+    private string? TryResolveActiveSaveSlot(UFunctionHookContext? ctx, out string? resolvedFilePath, bool forSave = false)
+    {
+        string? paramSlot = ctx != null
+            ? (TryReadFStringParam(ctx, "SlotName") ?? TryReadFStringParam(ctx, "SaveSlotName"))
+            : null;
+        if (!forSave && string.IsNullOrWhiteSpace(paramSlot)
+            && !string.IsNullOrWhiteSpace(_lastExplicitLoadedSlotName)
+            && DateTime.UtcNow - _lastExplicitLoadedSlotUtc <= ExplicitLoadedSlotTtl)
+        {
+            paramSlot = _lastExplicitLoadedSlotName;
+        }
+
+        string? gmSlot = TryReadGameModeSlotName();
+        string? latestFile = forSave ? TryGetLatestSaveFilePath() : null;
+
+        return ResolveActiveSaveSlotCandidate(
+            paramSlot,
+            gmSlot,
+            latestFile,
+            TryFindSaveFilePathForSlot,
+            out resolvedFilePath,
+            allowLatestFileFallback: forSave);
+    }
+
+    private void OnExplicitLoadPrefix(UFunctionHookContext ctx)
+    {
+        string? slot = TryReadFStringParam(ctx, "SlotName") ?? TryReadFStringParam(ctx, "SaveSlotName");
+        if (!IsPlaceholderSaveSlotName(slot))
+        {
+            _lastExplicitLoadedSlotName = slot!.Trim();
+            _lastExplicitLoadedSlotUtc = DateTime.UtcNow;
+        }
     }
 
     private static string? TryReadGameModeSlotName()
@@ -311,8 +397,7 @@ public sealed class GameLifecycleObserver : IDisposable
         foreach (string propName in GameModeSlotProperties)
         {
             if (gm.TryGetStringProperty(propName, out string value) &&
-                !string.IsNullOrWhiteSpace(value) &&
-                !string.Equals(value.Trim(), "None", StringComparison.OrdinalIgnoreCase))
+                !IsPlaceholderSaveSlotName(value))
             {
                 return value.Trim();
             }
@@ -375,15 +460,108 @@ public sealed class GameLifecycleObserver : IDisposable
 
     private void PollTimeManager()
     {
-        var timeMgr = UWorldQuery.FindFirstLiveInstance("BP_TimeManager_C", persistentLevelOnly: true);
-        if (timeMgr == null || !timeMgr.IsValid)
+        UObject? timeMgr = null;
+        int candidateCount = 0;
+        string sysMgrRefDesc = "cached";
+
+        // Fast path: reuse cached BP_TimeManager_C pointer (0 world scans).
+        if (_cachedTimeMgrPtr != 0 && NativeHostBridge.GetObjectClass(_cachedTimeMgrPtr) != 0)
         {
-            return;
+            timeMgr = new UObject(_cachedTimeMgrPtr);
         }
 
-        if (!TryReadGameTime(timeMgr, out int year, out int seasonRaw, out int day, out int hour, out int minute))
+        int year = 0, seasonRaw = 0, day = 0, hour = 0, minute = 0;
+        bool hasTime = timeMgr != null && timeMgr.IsValid && TryReadGameTime(timeMgr, out year, out seasonRaw, out day, out hour, out minute);
+
+        if (!hasTime)
         {
-            return;
+            var candidates = new List<UObject>();
+            var seen = new HashSet<nint>();
+            UObject? sysMgrTimeRef = null;
+
+            var sysMgr = UWorldQuery.FindFirstLiveInstance("BP_SystemsManager_C", persistentLevelOnly: true)
+                ?? UWorldQuery.FindFirstLiveInstance("BP_SystemsManager_C", persistentLevelOnly: false);
+            if (sysMgr != null && sysMgr.IsValid)
+            {
+                sysMgrTimeRef = sysMgr.GetObjectProperty("TimeManagerReference");
+                if (sysMgrTimeRef != null && sysMgrTimeRef.IsValid && seen.Add(sysMgrTimeRef.Address))
+                {
+                    candidates.Add(sysMgrTimeRef);
+                }
+            }
+
+            var instances = UWorldQuery.FindLiveInstances("BP_TimeManager_C", persistentLevelOnly: false);
+            for (int i = 0; i < instances.Count; i++)
+            {
+                var inst = instances[i];
+                if (inst.IsValid && seen.Add(inst.Address))
+                {
+                    candidates.Add(inst);
+                }
+            }
+
+            candidateCount = candidates.Count;
+            sysMgrRefDesc = sysMgrTimeRef != null && sysMgrTimeRef.IsValid
+                ? sysMgrTimeRef.GetName()
+                : "none";
+
+            if (candidates.Count == 0)
+            {
+                return;
+            }
+
+            UObject? lastValid = null;
+            int lastY = 0, lastS = 0, lastD = 0, lastH = 0, lastM = 0;
+            bool hasLastValidTime = false;
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var inst = candidates[i];
+                if (!inst.IsValid)
+                {
+                    continue;
+                }
+
+                if (TryReadGameTime(inst, out int y, out int s, out int d, out int h, out int m))
+                {
+                    lastValid = inst;
+                    lastY = y;
+                    lastS = s;
+                    lastD = d;
+                    lastH = h;
+                    lastM = m;
+                    hasLastValidTime = true;
+
+                    if (y > 1 || s > 0 || d > 1)
+                    {
+                        timeMgr = inst;
+                        year = y;
+                        seasonRaw = s;
+                        day = d;
+                        hour = h;
+                        minute = m;
+                        hasTime = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasTime)
+            {
+                if (!hasLastValidTime || lastValid == null)
+                {
+                    return;
+                }
+
+                timeMgr = lastValid;
+                year = lastY;
+                seasonRaw = lastS;
+                day = lastD;
+                hour = lastH;
+                minute = lastM;
+            }
+
+            _cachedTimeMgrPtr = timeMgr!.Address;
         }
 
         var season = (Season)Math.Clamp(seasonRaw, 0, 3);
@@ -391,12 +569,50 @@ public sealed class GameLifecycleObserver : IDisposable
 
         if (!_hasTimeBaseline)
         {
+            bool wasPreviouslyInitialized = _hasEverHadTimeBaseline;
+            int prevYear = _lastYear;
+            int prevSeason = _lastSeason;
+            int prevDay = _lastDay;
+            int prevHour = _lastHour;
+
             _hasTimeBaseline = true;
+            _hasEverHadTimeBaseline = true;
             _lastYear = year;
             _lastSeason = seasonRaw;
             _lastDay = day;
             _lastHour = hour;
+            _timeProbeInitialUtc = DateTime.UtcNow;
+            _pendingTimeFollowupProbe = year == 1 && seasonRaw == 0 && day == 1;
+
+            _logger.Info($"[Lifecycle] TimeMgr probe after load: count={candidateCount}, sysMgrRef={sysMgrRefDesc}, name={timeMgr!.GetName()}, year={year}, season={seasonRaw} ({season}), day={day}, hour={hour}, min={minute}, rawInts=[{FormatRawGameTimeInts(timeMgr)}]");
+            if (year == 1 && seasonRaw == 0 && day == 1)
+            {
+                bool hasCurrentTime = timeMgr.TryGetProperty("CurrentTime", out StGameTime ct) && ct.IsValid;
+                bool hasGameTime = timeMgr.TryGetProperty("GameTime", out StGameTime gt) && gt.IsValid;
+                if (hasCurrentTime || hasGameTime)
+                {
+                    _logger.Info($"[Lifecycle] TimeMgr alt structs: CurrentTime={(hasCurrentTime ? $"Y{ct.Year}/S{ct.Season}/D{ct.NormalizedDay}" : "n/a")}, GameTime={(hasGameTime ? $"Y{gt.Year}/S{gt.Season}/D{gt.NormalizedDay}" : "n/a")}");
+                }
+            }
+
+            if (wasPreviouslyInitialized || seasonRaw != prevSeason || year != prevYear || day != prevDay)
+            {
+                _lifecycle.NotifySeasonChanged(season, year);
+                _lifecycle.NotifyDayChanged(day, season, year);
+                if (hour != prevHour)
+                {
+                    _lifecycle.NotifyHourChanged(hour, day, season, year);
+                }
+            }
+
             return;
+        }
+
+        bool dateChanged = seasonRaw != _lastSeason || year != _lastYear || day != _lastDay;
+        if (_pendingTimeFollowupProbe && (dateChanged || DateTime.UtcNow - _timeProbeInitialUtc >= TimeSpan.FromSeconds(10)))
+        {
+            _pendingTimeFollowupProbe = false;
+            _logger.Info($"[Lifecycle] TimeMgr probe followup: count={candidateCount}, sysMgrRef={sysMgrRefDesc}, name={timeMgr!.GetName()}, year={year}, season={seasonRaw} ({season}), day={day}, hour={hour}, min={minute}, rawInts=[{FormatRawGameTimeInts(timeMgr)}]");
         }
 
         if (seasonRaw != _lastSeason || year != _lastYear)
@@ -419,6 +635,19 @@ public sealed class GameLifecycleObserver : IDisposable
         }
     }
 
+    private static string FormatRawGameTimeInts(UObject timeMgr)
+    {
+        if (timeMgr.TryGetProperty("Time", out StGameTime st)
+            || timeMgr.TryGetProperty("ST_Time", out st)
+            || timeMgr.TryGetProperty("CurrentTime", out st)
+            || timeMgr.TryGetProperty("GameTime", out st))
+        {
+            return $"h={st.Hour},m={st.Minute},s={st.Second},day={st.Day},season={st.Season},year={st.Year}";
+        }
+
+        return "n/a";
+    }
+
     private static bool TryReadGameTime(
         UObject timeMgr,
         out int year,
@@ -427,15 +656,41 @@ public sealed class GameLifecycleObserver : IDisposable
         out int hour,
         out int minute)
     {
-        if ((timeMgr.TryGetProperty("Time", out StGameTime st) || timeMgr.TryGetProperty("ST_Time", out st)) &&
-            st.IsValid)
+        if (timeMgr.TryGetProperty("Time", out StGameTime st)
+            || timeMgr.TryGetProperty("ST_Time", out st)
+            || timeMgr.TryGetProperty("CurrentTime", out st)
+            || timeMgr.TryGetProperty("GameTime", out st))
         {
-            year = st.Year;
-            season = st.Season;
-            day = st.NormalizedDay;
-            hour = st.Hour;
-            minute = st.Minute;
-            return true;
+            bool anyValid = false;
+            year = 1; season = 0; day = 1; hour = 8; minute = 0;
+
+            if (st.Hour is >= 0 and <= 23) { hour = st.Hour; anyValid = true; }
+            if (st.Minute is >= 0 and <= 59) { minute = st.Minute; anyValid = true; }
+            if (st.Year is >= 1 and <= 10000) { year = st.Year; anyValid = true; }
+            if (st.Day is >= 0 and <= 31) { day = st.NormalizedDay; anyValid = true; }
+            if (st.Season is >= 0 and <= 3) { season = st.Season; anyValid = true; }
+
+            using (var seasonCall = UFunctionCall.Create(timeMgr, "GetCurrentSeason"))
+            {
+                if (seasonCall.IsValid && seasonCall.TryInvoke())
+                {
+                    if (seasonCall.TryGetResult<int>(out int fnSeason, "Season") && fnSeason is >= 0 and <= 3)
+                    {
+                        season = fnSeason;
+                        anyValid = true;
+                    }
+                    else if (seasonCall.TryGetResult<byte>(out byte fnSeasonEnum, "Season_Enum") && fnSeasonEnum <= 3)
+                    {
+                        season = fnSeasonEnum;
+                        anyValid = true;
+                    }
+                }
+            }
+
+            if (anyValid)
+            {
+                return true;
+            }
         }
 
         // Fallback to individual properties if present
@@ -465,7 +720,17 @@ public sealed class GameLifecycleObserver : IDisposable
 
     private void PollPlayerSpawn()
     {
-        var pc = UWorldQuery.FindFirstLiveInstance("PC_Player_C", persistentLevelOnly: true);
+        UObject? pc = null;
+        if (_cachedPcPtr != 0 && NativeHostBridge.GetObjectClass(_cachedPcPtr) != 0)
+        {
+            pc = new UObject(_cachedPcPtr);
+        }
+        else
+        {
+            pc = UWorldQuery.FindFirstLiveInstance("PC_Player_C", persistentLevelOnly: true);
+            _cachedPcPtr = pc != null && pc.IsValid ? pc.Address : 0;
+        }
+
         if (pc == null || !pc.IsValid)
         {
             _lastPlayerPawnPtr = 0;
@@ -491,12 +756,15 @@ public sealed class GameLifecycleObserver : IDisposable
         if (pawn.Address != _lastPlayerPawnPtr)
         {
             _lastPlayerPawnPtr = pawn.Address;
+            _cachedTimeMgrPtr = 0;
+            _hasTimeBaseline = false;
+            _pendingTimeFollowupProbe = false;
 
             var now = DateTime.UtcNow;
             if (now - _lastSaveLoadedUtc >= PlayerSpawnSuppressWindow &&
                 now - _lastNewCampaignUtc >= PlayerSpawnSuppressWindow)
             {
-                string? resolvedSlot = TryResolveActiveSaveSlot(ctx: null, out string? filePath);
+                string? resolvedSlot = TryResolveActiveSaveSlot(ctx: null, out string? filePath, forSave: false);
                 if (string.IsNullOrWhiteSpace(resolvedSlot) && _saveSession != null && !_saveSession.IsNewCampaignSession)
                 {
                     resolvedSlot = _saveSession.ActiveSaveSlotName;
@@ -522,7 +790,14 @@ public sealed class GameLifecycleObserver : IDisposable
             return;
         }
 
-        string? resolvedSlot = TryResolveActiveSaveSlot(ctx, out string? filePath);
+        string? paramSlot = TryReadFStringParam(ctx, "SlotName") ?? TryReadFStringParam(ctx, "SaveSlotName");
+        if (!IsPlaceholderSaveSlotName(paramSlot))
+        {
+            _lastExplicitLoadedSlotName = paramSlot!.Trim();
+            _lastExplicitLoadedSlotUtc = now;
+        }
+
+        string? resolvedSlot = TryResolveActiveSaveSlot(ctx, out string? filePath, forSave: false);
         string slotName = string.IsNullOrWhiteSpace(resolvedSlot) ? "default" : resolvedSlot;
         if (!isQuickOrAutoSave)
         {
@@ -530,7 +805,10 @@ public sealed class GameLifecycleObserver : IDisposable
         }
 
         _lastSaveLoadedUtc = now;
+        _cachedTimeMgrPtr = 0;
+        _cachedPcPtr = 0;
         _hasTimeBaseline = false;
+        _pendingTimeFollowupProbe = false;
         _lastPlayerPawnPtr = 0;
         _saveSession?.UpdateActiveSave(slotName, filePath, isNewCampaign: false);
         _lifecycle.NotifySaveLoaded(slotName, filePath, isQuickOrAutoSave);
@@ -544,7 +822,7 @@ public sealed class GameLifecycleObserver : IDisposable
             return;
         }
 
-        string? resolvedSlot = TryResolveActiveSaveSlot(ctx, out string? filePath);
+        string? resolvedSlot = TryResolveActiveSaveSlot(ctx, out string? filePath, forSave: true);
         string slotName = string.IsNullOrWhiteSpace(resolvedSlot)
             ? (_saveSession?.ActiveSaveSlotName ?? "default")
             : resolvedSlot;
@@ -624,6 +902,8 @@ public sealed class GameLifecycleObserver : IDisposable
         }
 
         _disposed = true;
+        _saveDirTimer?.Dispose();
+        _saveDirTimer = null;
         foreach (var reg in _hookRegistrations)
         {
             reg.Dispose();

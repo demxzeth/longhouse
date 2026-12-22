@@ -4,6 +4,7 @@
 #include "longhouse/logger.hpp"
 #include "longhouse/overlay.hpp"
 #include "longhouse/ue5_types.hpp"
+#include "longhouse/umg_menu.hpp"
 
 #include <Windows.h>
 #include <algorithm>
@@ -1369,6 +1370,14 @@ int32_t api_find_live_instances(
     const int32_t count = ue.get_object_count();
     int32_t found = 0;
 
+    // Fast path: cache positive/negative ClassPrivate -> IsA(target_cls) decisions per scan.
+    // Avoids walking SuperStruct chains 200k+ times during a single GUObjectArray sweep.
+    const int32_t max_classes_cache = 256;
+    const UStruct* is_a_yes[max_classes_cache]{};
+    int32_t is_a_yes_count = 0;
+    const UStruct* is_a_no[max_classes_cache]{};
+    int32_t is_a_no_count = 0;
+
     for (int32_t i = 0; i < count; ++i) {
         UObject* obj = ue.get_object_by_index(i);
         if (!obj) {
@@ -1381,23 +1390,42 @@ int32_t api_find_live_instances(
         if (!seh_read_uobject_fast(obj, i, &flags, &cls, &outer)) {
             continue;
         }
-        if ((flags & kSkipFlags) != 0) {
+        if ((flags & kSkipFlags) != 0 || !cls) {
             continue;
         }
 
-        // IsA(target_cls) via SuperStruct walk
-        bool is_a = false;
-        const UStruct* cur_cls = cls;
-        for (int depth = 0; depth < 32 && is_valid_user_ptr(cur_cls); ++depth) {
-            if (cur_cls == target_cls) {
-                is_a = true;
-                break;
+        // Fastest possible check first: pointer equality + small per-scan IsA cache
+        bool is_a = (cls == target_cls);
+        if (!is_a) {
+            bool known = false;
+            for (int32_t k = 0; k < is_a_no_count; ++k) {
+                if (is_a_no[k] == cls) { known = true; break; }
             }
-            UStruct* super = nullptr;
-            if (!seh_read_super_struct(cur_cls, &super)) {
-                break;
+            if (known) {
+                continue;
             }
-            cur_cls = super;
+            for (int32_t k = 0; k < is_a_yes_count; ++k) {
+                if (is_a_yes[k] == cls) { is_a = true; known = true; break; }
+            }
+            if (!known) {
+                const UStruct* cur_cls = cls;
+                for (int depth = 0; depth < 32 && is_valid_user_ptr(cur_cls); ++depth) {
+                    if (cur_cls == target_cls) {
+                        is_a = true;
+                        break;
+                    }
+                    UStruct* super = nullptr;
+                    if (!seh_read_super_struct(cur_cls, &super)) {
+                        break;
+                    }
+                    cur_cls = super;
+                }
+                if (is_a && is_a_yes_count < max_classes_cache) {
+                    is_a_yes[is_a_yes_count++] = cls;
+                } else if (!is_a && is_a_no_count < max_classes_cache) {
+                    is_a_no[is_a_no_count++] = cls;
+                }
+            }
         }
         if (!is_a) {
             continue;
@@ -1714,6 +1742,18 @@ int32_t api_set_text_input_capture(
     return HookManager::instance().set_text_input_capture(enabled != 0, callback, user_data);
 }
 
+bool seh_invoke_process_event(UE5Context& ue, UObject* obj, UFunction* fn, void* params) {
+    if (!seh_is_live_uobject(obj) || !seh_is_live_uobject(fn)) {
+        return false;
+    }
+    __try {
+        ue.invoke_process_event(obj, fn, params);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 uint64_t api_fname_find_or_add(const char* utf8_name, int32_t allow_create) {
     if (!utf8_name || !*utf8_name) {
         return 0;
@@ -1729,6 +1769,9 @@ uint64_t api_fname_find_or_add(const char* utf8_name, int32_t allow_create) {
         return 0;
     }
     static UObject* s_ksl_cdo = nullptr;
+    if (s_ksl_cdo && !seh_is_live_uobject(s_ksl_cdo)) {
+        s_ksl_cdo = nullptr;
+    }
     if (!s_ksl_cdo) {
         const int32_t count = ue.get_object_count();
         for (int32_t i = 0; i < count; ++i) {
@@ -1775,7 +1818,9 @@ uint64_t api_fname_find_or_add(const char* utf8_name, int32_t allow_create) {
         return 0;
     }
     std::memcpy(params.data() + prop_in->Offset_Internal, &fstr, sizeof(fstr));
-    ue.invoke_process_event(s_ksl_cdo, fn_conv, params.data());
+    if (!seh_invoke_process_event(ue, s_ksl_cdo, fn_conv, params.data())) {
+        return 0;
+    }
 
     FName result{};
     std::memcpy(&result, params.data() + prop_ret->Offset_Internal, sizeof(result));
@@ -1923,6 +1968,86 @@ int32_t api_export_class_metadata_ex(
     return copy_string_to_buffer(oss.str(), out_json, buffer_size);
 }
 
+void api_show_overlay_toast(const char* utf8_text, int32_t severity, float duration_seconds) {
+    OverlayManager::instance().show_toast(utf8_text ? utf8_text : "", severity, duration_seconds);
+}
+
+void api_set_overlay_banner(const char* utf8_text, int32_t visible) {
+    OverlayManager::instance().set_banner(utf8_text ? utf8_text : "", visible != 0);
+}
+
+LhStatus api_register_mod_button_setting(
+    const char* mod_id,
+    const char* key,
+    const char* label,
+    const char* category,
+    const char* tooltip,
+    LhModButtonCallback callback,
+    void* user_data) {
+    if (!mod_id || !*mod_id || !key || !*key || !label || !*label || !callback) {
+        return LH_ERR_INVALID_ARG;
+    }
+    return UmgMenuManager::instance().register_button_setting(
+        mod_id,
+        key,
+        label,
+        category ? category : "",
+        tooltip ? tooltip : "",
+        callback,
+        user_data);
+}
+
+void api_upsert_overlay_toast(
+    const char* key_utf8,
+    const char* text_utf8,
+    int32_t severity,
+    float duration_sec) {
+    OverlayManager::instance().upsert_toast(
+        key_utf8 ? key_utf8 : "",
+        text_utf8 ? text_utf8 : "",
+        severity,
+        duration_sec);
+}
+
+void api_dismiss_overlay_toast(const char* key_utf8) {
+    OverlayManager::instance().dismiss_toast(key_utf8 ? key_utf8 : "");
+}
+
+int32_t api_show_overlay_modal(
+    const char* id_utf8,
+    const char* title_utf8,
+    const char* pages_delimited_utf8,
+    const char* primary_btn_utf8,
+    const char* close_btn_utf8,
+    LhModalClosedCallback on_closed,
+    void* user_data) {
+    return OverlayManager::instance().show_modal(
+        id_utf8 ? id_utf8 : "",
+        title_utf8 ? title_utf8 : "",
+        pages_delimited_utf8 ? pages_delimited_utf8 : "",
+        primary_btn_utf8 ? primary_btn_utf8 : "",
+        close_btn_utf8 ? close_btn_utf8 : "",
+        on_closed,
+        user_data);
+}
+
+void api_close_overlay_modal(void) {
+    OverlayManager::instance().close_modal(0);
+}
+
+int32_t api_set_mod_setting_category(
+    const char* mod_id,
+    const char* key,
+    const char* category_utf8) {
+    if (!mod_id || !*mod_id || !key || !*key) {
+        return LH_ERR_INVALID_ARG;
+    }
+    return OverlayManager::instance().set_setting_category(
+        mod_id,
+        key,
+        category_utf8 ? category_utf8 : "");
+}
+
 const LhHostApi g_host_api = {
     sizeof(LhHostApi),
     LH_ABI_VERSION,
@@ -1982,7 +2107,15 @@ const LhHostApi g_host_api = {
     &api_find_datatable_row,
     &api_set_text_input_capture,
     &api_fname_find_or_add,
-    &api_export_class_metadata_ex
+    &api_export_class_metadata_ex,
+    &api_show_overlay_toast,
+    &api_set_overlay_banner,
+    &api_register_mod_button_setting,
+    &api_upsert_overlay_toast,
+    &api_dismiss_overlay_toast,
+    &api_show_overlay_modal,
+    &api_close_overlay_modal,
+    &api_set_mod_setting_category
 };
 
 } // namespace

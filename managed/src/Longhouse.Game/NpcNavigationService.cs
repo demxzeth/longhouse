@@ -303,13 +303,41 @@ public sealed class NpcNavigationService : INpcNavigationService
         string needle = nameOrQuery.Trim();
 
         // 1. Live player village buildings (BP_MasterBuilding_C in 2.7.x, BP_MasterBuild_C in 2.1.x)
+        // Use RU <-> EN alias matching and pick the closest matching building to the player.
+        var player = GameObjectResolver.FindPlayerCharacter();
+        var playerLoc = player != null && player.IsValid ? GameObjectResolver.GetActorLocation(player) : (GameVector3?)null;
+        GameVector3? bestMatchLoc = null;
+        float bestDistSq = float.MaxValue;
+
         foreach (var building in GameObjectResolver.FindLiveBuildings())
         {
             string bName = GetBuildingDisplayName(building);
-            if (bName.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            string bType = building.GetClass()?.GetName() ?? string.Empty;
+            if (!BuildingNameResolver.MatchesQuery(bName, needle) && !BuildingNameResolver.MatchesQuery(bType, needle))
             {
-                return GameObjectResolver.GetActorLocation(building);
+                continue;
             }
+
+            var loc = GameObjectResolver.GetActorLocation(building);
+            if (!playerLoc.HasValue)
+            {
+                return loc;
+            }
+
+            float dx = loc.X - playerLoc.Value.X;
+            float dy = loc.Y - playerLoc.Value.Y;
+            float dz = loc.Z - playerLoc.Value.Z;
+            float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < bestDistSq)
+            {
+                bestDistSq = distSq;
+                bestMatchLoc = loc;
+            }
+        }
+
+        if (bestMatchLoc.HasValue)
+        {
+            return bestMatchLoc.Value;
         }
 
         // 2. Known Valley & Oxbow settlement coordinates (EN + RU)

@@ -190,14 +190,114 @@ std::string UE5Context::get_object_full_name(const UObject* obj) const {
     return full_name;
 }
 
+namespace {
+
+bool seh_get_object_ptr_safe(const FUObjectArray* gobjects, int32_t index, UObject** out_obj) {
+    if (!gobjects || !out_obj) {
+        return false;
+    }
+    __try {
+        *out_obj = gobjects->ObjObjects.get_by_index(index);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_obj = nullptr;
+        return false;
+    }
+}
+
+bool seh_read_object_fields_safe(const UObject* obj, UClass** out_cls, UObject** out_outer) {
+    if (!obj) {
+        return false;
+    }
+    __try {
+        if (out_cls) *out_cls = obj->ClassPrivate;
+        if (out_outer) *out_outer = obj->OuterPrivate;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_cls) *out_cls = nullptr;
+        if (out_outer) *out_outer = nullptr;
+        return false;
+    }
+}
+
+bool seh_read_fnames_header_safe(const FNamePool* pool, uint32_t* out_block, uint32_t* out_cursor) {
+    if (!pool || !out_block || !out_cursor) {
+        return false;
+    }
+    __try {
+        *out_block = *reinterpret_cast<const volatile uint32_t*>(&pool->CurrentBlock);
+        *out_cursor = *reinterpret_cast<const volatile uint32_t*>(&pool->CurrentByteCursor);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_block = 0;
+        *out_cursor = 0;
+        return false;
+    }
+}
+
+bool seh_read_fname_block_ptr_safe(const FNamePool* pool, uint32_t block_idx, const uint8_t** out_block) {
+    if (!pool || !out_block || block_idx >= 8192u) {
+        return false;
+    }
+    __try {
+        *out_block = *reinterpret_cast<const uint8_t* const volatile*>(&pool->Blocks[block_idx]);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_block = nullptr;
+        return false;
+    }
+}
+
+bool seh_read_fname_entry_raw_safe(
+    const uint8_t* block,
+    uint32_t offset,
+    uint32_t block_limit,
+    uint16_t* out_len,
+    bool* out_wide,
+    uint32_t* out_entry_bytes,
+    char* out_ascii,
+    size_t out_ascii_cap) {
+    if (!block || offset + sizeof(FNameEntryHeader) > block_limit || !out_len || !out_wide || !out_entry_bytes) {
+        return false;
+    }
+    __try {
+        const auto* entry = reinterpret_cast<const FNameEntry*>(block + offset);
+        const uint16_t len = entry->Header.Len;
+        if (len == 0 || len >= 1024) {
+            return false;
+        }
+        const bool is_wide = entry->Header.bIsWide != 0;
+        const uint32_t char_bytes = is_wide ? (static_cast<uint32_t>(len) * 2u) : static_cast<uint32_t>(len);
+        const uint32_t entry_bytes = (sizeof(FNameEntryHeader) + char_bytes + 1u) & ~1u;
+        if (offset + entry_bytes > block_limit) {
+            return false;
+        }
+        *out_len = len;
+        *out_wide = is_wide;
+        *out_entry_bytes = entry_bytes;
+        if (!is_wide && out_ascii && out_ascii_cap > len) {
+            std::memcpy(out_ascii, entry->AnsiName, len);
+            out_ascii[len] = '\0';
+        } else if (out_ascii && out_ascii_cap > 0) {
+            out_ascii[0] = '\0';
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace
+
 UObject* UE5Context::find_object(std::string_view full_name) const {
     if (!gobjects_ || !gnames_) {
         return nullptr;
     }
     const int32_t count = get_object_count();
     for (int32_t i = 0; i < count; ++i) {
-        UObject* obj = get_object_by_index(i);
-        if (obj && get_object_full_name(obj) == full_name) {
+        UObject* obj = nullptr;
+        if (!seh_get_object_ptr_safe(gobjects_, i, &obj) || !obj) continue;
+        if (get_object_full_name(obj) == full_name) {
             return obj;
         }
     }
@@ -208,11 +308,17 @@ UObject* UE5Context::find_object(std::string_view full_name) const {
     // historically passed only the path. Both forms resolve here on 2.1.x and 2.7.x.
     if (full_name.find(' ') == std::string_view::npos) {
         for (int32_t i = 0; i < count; ++i) {
-            UObject* obj = get_object_by_index(i);
-            if (!obj) continue;
+            UObject* obj = nullptr;
+            if (!seh_get_object_ptr_safe(gobjects_, i, &obj) || !obj) continue;
             std::string path;
-            for (const UObject* outer = obj->OuterPrivate; outer != nullptr; outer = outer->OuterPrivate) {
+            UObject* outer = nullptr;
+            int depth = 0;
+            if (!seh_read_object_fields_safe(obj, nullptr, &outer)) continue;
+            while (outer != nullptr && depth++ < 32) {
                 path = get_object_name(outer) + "." + path;
+                UObject* next_outer = nullptr;
+                if (!seh_read_object_fields_safe(outer, nullptr, &next_outer)) break;
+                outer = next_outer;
             }
             path += get_object_name(obj);
             if (path == full_name) {
@@ -223,21 +329,50 @@ UObject* UE5Context::find_object(std::string_view full_name) const {
     return nullptr;
 }
 
+std::mutex g_class_cache_mutex;
+std::unordered_map<std::string, UClass*> g_class_cache;
+
 UClass* UE5Context::find_class(std::string_view class_name) const {
-    if (!gobjects_ || !gnames_) {
+    if (!gobjects_ || !gnames_ || class_name.empty()) {
         return nullptr;
     }
-    const int32_t count = get_object_count();
-    for (int32_t i = 0; i < count; ++i) {
-        UObject* obj = get_object_by_index(i);
-        if (!obj) continue;
-        if (get_object_name(obj) == class_name) {
-            if (obj->ClassPrivate) {
-                const std::string meta_cls = get_object_name(obj->ClassPrivate);
+
+    const std::string key(class_name);
+    {
+        std::lock_guard<std::mutex> lock(g_class_cache_mutex);
+        auto it = g_class_cache.find(key);
+        if (it != g_class_cache.end() && it->second) {
+            UClass* cached = it->second;
+            UClass* meta = nullptr;
+            if (seh_read_object_fields_safe(cached, &meta, nullptr) && meta) {
+                const std::string meta_cls = get_object_name(meta);
                 if (meta_cls == "Class" ||
                     meta_cls == "WidgetBlueprintGeneratedClass" ||
                     meta_cls == "BlueprintGeneratedClass") {
-                    return static_cast<UClass*>(obj);
+                    if (get_object_name(cached) == class_name) {
+                        return cached;
+                    }
+                }
+            }
+            g_class_cache.erase(it);
+        }
+    }
+
+    const int32_t count = get_object_count();
+    for (int32_t i = 0; i < count; ++i) {
+        UObject* obj = nullptr;
+        if (!seh_get_object_ptr_safe(gobjects_, i, &obj) || !obj) continue;
+        if (get_object_name(obj) == class_name) {
+            UClass* cls = nullptr;
+            if (seh_read_object_fields_safe(obj, &cls, nullptr) && cls) {
+                const std::string meta_cls = get_object_name(cls);
+                if (meta_cls == "Class" ||
+                    meta_cls == "WidgetBlueprintGeneratedClass" ||
+                    meta_cls == "BlueprintGeneratedClass") {
+                    auto* found = static_cast<UClass*>(obj);
+                    std::lock_guard<std::mutex> lock(g_class_cache_mutex);
+                    g_class_cache[key] = found;
+                    return found;
                 }
             }
         }
@@ -296,31 +431,39 @@ uint64_t UE5Context::string_to_fname(std::string_view name) const {
         }
     }
 
-    const uint32_t max_blocks = (std::min)(gnames_->CurrentBlock + 1, 8192u);
+    uint32_t current_block = 0;
+    uint32_t current_byte_cursor = 0;
+    if (!seh_read_fnames_header_safe(gnames_, &current_block, &current_byte_cursor)) {
+        return 0;
+    }
+
+    const uint32_t max_blocks = (std::min)(current_block + 1, 8192u);
     constexpr uint32_t kBlockSize = 65536u * 2u; // 65536 stride-2 slots per block = 131072 bytes
 
+    char ascii_buf[1024]{};
     for (uint32_t b = 0; b < max_blocks; ++b) {
-        const uint8_t* block = gnames_->Blocks[b];
-        if (!block) continue;
+        const uint8_t* block = nullptr;
+        if (!seh_read_fname_block_ptr_safe(gnames_, b, &block) || !block) continue;
 
-        const uint32_t block_limit = (b == gnames_->CurrentBlock)
-            ? (std::min)(gnames_->CurrentByteCursor, kBlockSize)
+        const uint32_t block_limit = (b == current_block)
+            ? (std::min)(current_byte_cursor, kBlockSize)
             : kBlockSize;
 
         uint32_t offset = 0;
         while (offset + sizeof(FNameEntryHeader) <= block_limit) {
-            const auto* entry = reinterpret_cast<const FNameEntry*>(block + offset);
-            const uint16_t len = entry->Header.Len;
-            if (len == 0 || len >= 1024) {
-                break;
-            }
-            const uint32_t char_bytes = entry->Header.bIsWide ? (static_cast<uint32_t>(len) * 2u) : static_cast<uint32_t>(len);
-            const uint32_t entry_bytes = (sizeof(FNameEntryHeader) + char_bytes + 1u) & ~1u;
-            if (offset + entry_bytes > block_limit) {
+            uint16_t len = 0;
+            bool is_wide = false;
+            uint32_t entry_bytes = 0;
+            if (!seh_read_fname_entry_raw_safe(
+                    block, offset, block_limit, &len, &is_wide, &entry_bytes, ascii_buf, sizeof(ascii_buf))) {
                 break;
             }
 
-            if (entry->to_string() == name) {
+            bool matched = false;
+            if (!is_wide) {
+                matched = (std::string_view(ascii_buf, len) == name);
+            }
+            if (matched) {
                 const uint32_t comp_idx = (b << 16) | (offset >> 1);
                 const uint64_t raw = FName{comp_idx, 0}.to_raw();
                 std::lock_guard<std::mutex> lock(s_fname_cache_mutex);

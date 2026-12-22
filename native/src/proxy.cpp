@@ -21,7 +21,7 @@ constexpr int kDwmOrdinalCount = 99;
 
 std::mutex g_dwm_mutex;
 HMODULE g_real_dwmapi = nullptr;
-FARPROC g_dwm_procs[kDwmOrdinalCount]{};
+std::atomic<FARPROC> g_dwm_procs[kDwmOrdinalCount]{};
 
 } // namespace
 
@@ -29,8 +29,8 @@ extern "C" void* longhouse_get_dwm_proc(int index) {
     if (index < 0 || index >= kDwmOrdinalCount) {
         return nullptr;
     }
-    if (g_dwm_procs[index] != nullptr) {
-        return reinterpret_cast<void*>(g_dwm_procs[index]);
+    if (FARPROC cached = g_dwm_procs[index].load(std::memory_order_acquire); cached != nullptr) {
+        return reinterpret_cast<void*>(cached);
     }
 
     std::lock_guard<std::mutex> lock(g_dwm_mutex);
@@ -42,11 +42,13 @@ extern "C" void* longhouse_get_dwm_proc(int index) {
             g_real_dwmapi = LoadLibraryW(real_path.c_str());
         }
     }
-    if (g_real_dwmapi && !g_dwm_procs[index]) {
+    FARPROC proc = g_dwm_procs[index].load(std::memory_order_relaxed);
+    if (g_real_dwmapi && !proc) {
         const auto ordinal = static_cast<uintptr_t>(kDwmOrdinalBase + index);
-        g_dwm_procs[index] = GetProcAddress(g_real_dwmapi, reinterpret_cast<LPCSTR>(ordinal));
+        proc = GetProcAddress(g_real_dwmapi, reinterpret_cast<LPCSTR>(ordinal));
+        g_dwm_procs[index].store(proc, std::memory_order_release);
     }
-    return reinterpret_cast<void*>(g_dwm_procs[index]);
+    return reinterpret_cast<void*>(proc);
 }
 
 namespace longhouse {
@@ -104,6 +106,7 @@ void initialize_runtime(HMODULE self_module) {
     }
 
     // 2b. Initialize DX11/DX12 in-game overlay & UMG MainMenu injection
+    OverlayManager::instance().set_shutdown_callback(&shutdown_runtime);
     OverlayManager::instance().set_umg_dump_path(longhouse_dir / "Logs" / "umg_dump.txt");
     OverlayManager::instance().initialize();
     UmgMenuManager::instance().initialize();

@@ -81,6 +81,10 @@ typedef void (*LhModDropdownChangedCallback)(
     const char* new_option,
     void* user_data);
 
+typedef void (*LhModButtonCallback)(void* user_data);
+
+typedef void (*LhModalClosedCallback)(int32_t completed_tour, void* user_data);
+
 typedef void (*LhTickCallback)(float delta_seconds, void* user_data);
 
 /**
@@ -326,6 +330,47 @@ typedef struct LhHostApi {
         int32_t include_super,
         char* out_json,
         int32_t buffer_size);
+
+    /* Overlay Notifications & Banner (0.1.0) */
+    void (*show_overlay_toast)(
+        const char* utf8_text,
+        int32_t severity,
+        float duration_seconds);
+    void (*set_overlay_banner)(
+        const char* utf8_text,
+        int32_t visible);
+
+    /* Mod Action Buttons (0.1.0) */
+    LhStatus (*register_mod_button_setting)(
+        const char* mod_id,
+        const char* key,
+        const char* label,
+        const char* category,
+        const char* tooltip,
+        LhModButtonCallback callback,
+        void* user_data);
+
+    /* Keyed Toasts, Modal Wizard & MCM Categories */
+    void (*upsert_overlay_toast)(
+        const char* key_utf8,
+        const char* text_utf8,
+        int32_t severity,
+        float duration_sec);
+    void (*dismiss_overlay_toast)(
+        const char* key_utf8);
+    int32_t (*show_overlay_modal)(
+        const char* id_utf8,
+        const char* title_utf8,
+        const char* pages_delimited_utf8,
+        const char* primary_btn_utf8,
+        const char* close_btn_utf8,
+        LhModalClosedCallback on_closed,
+        void* user_data);
+    void (*close_overlay_modal)(void);
+    int32_t (*set_mod_setting_category)(
+        const char* mod_id,
+        const char* key,
+        const char* category_utf8);
 } LhHostApi;
 
 /**
@@ -348,5 +393,5 @@ typedef void (*LhManagedShutdownFn)(void);
 #ifdef __cplusplus
 }
 
-static_assert(sizeof(LhHostApi) == 8 + 57 * sizeof(void*), "LhHostApi layout must have no unexpected padding on Win64");
+static_assert(sizeof(LhHostApi) == 8 + 65 * sizeof(void*), "LhHostApi layout must have no unexpected padding on Win64");
 #endif

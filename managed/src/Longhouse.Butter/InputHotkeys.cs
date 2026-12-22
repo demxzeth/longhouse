@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Longhouse.Butter;
 
 [Flags]
@@ -25,6 +27,8 @@ public interface IHotkeyService
     bool ProcessKeyEvent(int virtualKey, KeyModifiers modifiers);
     bool ProcessKeyEvent(int virtualKey, KeyModifiers modifiers, bool isDown);
     void ReleaseAllHeld();
+    bool IsKeyDown(int virtualKey);
+    bool IsComboDown(int virtualKey, bool requireAlt = false, bool requireCtrl = false, bool requireShift = false);
 }
 
 public sealed class HotkeyService : IHotkeyService
@@ -179,6 +183,55 @@ public sealed class HotkeyService : IHotkeyService
             cb();
         }
     }
+
+    public bool IsKeyDown(int virtualKey)
+    {
+        if (!OperatingSystem.IsWindows() || virtualKey <= 0 || virtualKey > 0xFF)
+        {
+            return false;
+        }
+
+        try
+        {
+            return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool IsComboDown(int virtualKey, bool requireAlt = false, bool requireCtrl = false, bool requireShift = false)
+    {
+        if (!IsKeyDown(virtualKey))
+        {
+            return false;
+        }
+
+        const int VkShift = 0x10;
+        const int VkControl = 0x11;
+        const int VkMenu = 0x12;
+
+        if (requireAlt && !IsKeyDown(VkMenu))
+        {
+            return false;
+        }
+
+        if (requireCtrl && !IsKeyDown(VkControl))
+        {
+            return false;
+        }
+
+        if (requireShift && !IsKeyDown(VkShift))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
 
     private void Unregister(HotkeyBinding binding)
     {

@@ -221,27 +221,108 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
     {
         if (NativeHostBridge.IsInitialized)
         {
+            int year = _lifecycle?.CurrentYear ?? 1;
+            int seasonRaw = (int)(_lifecycle?.CurrentSeason ?? Season.Spring);
+            int day = _lifecycle?.CurrentDay ?? 1;
+            int hour = _lifecycle?.CurrentHour ?? 8;
+            int minute = _lifecycle?.CurrentMinute ?? 0;
+            bool readAny = false;
+
             var timeMgr = GameObjectResolver.FindTimeManager();
             if (timeMgr != null && timeMgr.IsValid)
             {
-                if ((timeMgr.TryGetProperty("Time", out StGameTime st) || timeMgr.TryGetProperty("ST_Time", out st))
-                    && st.IsValid)
+                bool hasRawStruct = timeMgr.TryGetProperty("Time", out StGameTime st)
+                    || timeMgr.TryGetProperty("ST_Time", out st)
+                    || timeMgr.TryGetProperty("CurrentTime", out st)
+                    || timeMgr.TryGetProperty("GameTime", out st);
+
+                if (hasRawStruct)
                 {
-                    return new GameDateTime(
-                        st.Year,
-                        (Season)Math.Clamp(st.Season, 0, 3),
-                        st.NormalizedDay,
-                        st.Hour,
-                        st.Minute);
+                    if (st.Hour is >= 0 and <= 23) { hour = st.Hour; readAny = true; }
+                    if (st.Minute is >= 0 and <= 59) { minute = st.Minute; readAny = true; }
+                    if (st.Year is >= 1 and <= 10000) { year = st.Year; readAny = true; }
+                    if (st.Day is >= 0 and <= 31) { day = st.NormalizedDay; readAny = true; }
+                    if (st.Season is >= 0 and <= 3) { seasonRaw = st.Season; readAny = true; }
+                }
+                else
+                {
+                    if (timeMgr.TryGetProperty<int>("Year", out int y) && y >= 1) { year = y; readAny = true; }
+                    if (timeMgr.TryGetProperty<int>("Season", out int s) && s >= 0 && s <= 3) { seasonRaw = s; readAny = true; }
+                    if (timeMgr.TryGetProperty<int>("Day", out int d) && d >= 1) { day = d; readAny = true; }
+                    if (timeMgr.TryGetProperty<int>("Hour", out int h) && h >= 0 && h <= 23) { hour = h; readAny = true; }
+                    if (timeMgr.TryGetProperty<int>("Minute", out int m) && m >= 0 && m <= 59) { minute = m; readAny = true; }
                 }
 
-                // Fallback to individual int properties ONLY if StGameTime read fails (never reinterpret Time as float).
-                int year = timeMgr.TryGetProperty<int>("Year", out int y) ? Math.Max(1, y) : (_lifecycle?.CurrentYear ?? 1);
-                int seasonRaw = timeMgr.TryGetProperty<int>("Season", out int s) ? s : (int)(_lifecycle?.CurrentSeason ?? Season.Spring);
-                int day = timeMgr.TryGetProperty<int>("Day", out int d) ? Math.Max(1, d) : (_lifecycle?.CurrentDay ?? 1);
-                int hour = timeMgr.TryGetProperty<int>("Hour", out int h) ? Math.Clamp(h, 0, 23) : (_lifecycle?.CurrentHour ?? 8);
-                int minute = timeMgr.TryGetProperty<int>("Minute", out int m) ? Math.Clamp(m, 0, 59) : (_lifecycle?.CurrentMinute ?? 0);
+                // 2.7.0.5: GetCurrentYear / GetCurrentSeason authoritative cross-check.
+                if (year <= 1)
+                {
+                    using var yearCall = UFunctionCall.Create(timeMgr, "GetCurrentYear");
+                    if (yearCall.IsValid && yearCall.TryInvoke() && yearCall.TryGetResult<int>(out int fnYear, "Year") && fnYear >= 1)
+                    {
+                        year = fnYear;
+                        readAny = true;
+                    }
+                }
 
+                using (var seasonCall = UFunctionCall.Create(timeMgr, "GetCurrentSeason"))
+                {
+                    if (seasonCall.IsValid && seasonCall.TryInvoke())
+                    {
+                        if (seasonCall.TryGetResult<int>(out int fnSeason, "Season") && fnSeason >= 0 && fnSeason <= 3)
+                        {
+                            seasonRaw = fnSeason;
+                            readAny = true;
+                        }
+                        else if (seasonCall.TryGetResult<byte>(out byte fnSeasonEnum, "Season_Enum") && fnSeasonEnum <= 3)
+                        {
+                            seasonRaw = fnSeasonEnum;
+                            readAny = true;
+                        }
+                    }
+                }
+            }
+
+            // Cross-check with BP_WeatherManager_C whenever timeMgr did not yield valid hours/date.
+            var weatherMgr = GameObjectResolver.FindWeatherManager();
+            if (weatherMgr != null && weatherMgr.IsValid)
+            {
+                if (!readAny && weatherMgr.TryGetProperty("Time", out StGameTime wst) && wst.Hour is >= 0 and <= 23)
+                {
+                    if (wst.Year is >= 1 and <= 10000) year = wst.Year;
+                    if (wst.Season is >= 0 and <= 3) seasonRaw = wst.Season;
+                    if (wst.Day is >= 0 and <= 31) day = wst.NormalizedDay;
+                    hour = wst.Hour;
+                    if (wst.Minute is >= 0 and <= 59) minute = wst.Minute;
+                    readAny = true;
+                }
+                else if (!readAny)
+                {
+                    if (weatherMgr.TryGetProperty<int>("Season", out int ws) && ws >= 0 && ws <= 3)
+                    {
+                        seasonRaw = ws;
+                        readAny = true;
+                    }
+                    else if (weatherMgr.TryGetProperty<byte>("CurrentSeason", out byte wcs) && wcs <= 3)
+                    {
+                        seasonRaw = wcs;
+                        readAny = true;
+                    }
+
+                    if (weatherMgr.TryGetProperty<float>("TimeOfDay", out float tod) && float.IsFinite(tod))
+                    {
+                        float todHours = tod <= 1.01f && tod >= 0f ? tod * 24f : tod;
+                        if (todHours >= 0f && todHours < 24f)
+                        {
+                            hour = (int)MathF.Floor(todHours);
+                            minute = (int)MathF.Floor((todHours - hour) * 60f);
+                            readAny = true;
+                        }
+                    }
+                }
+            }
+
+            if (readAny)
+            {
                 return new GameDateTime(year, (Season)Math.Clamp(seasonRaw, 0, 3), day, hour, minute);
             }
         }
@@ -254,6 +335,52 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
             _lifecycle?.CurrentMinute ?? 0);
     }
 
+    /// <summary>
+    /// Classifies raw weather parameters (Medieval Dynasty 2.7.0.5 <c>BP_WeatherManager_C</c>)
+    /// into a high-level <see cref="WeatherKind"/>.
+    /// </summary>
+    public static WeatherKind ClassifyWeather(
+        bool isPrecipitating,
+        float precipIntensity,
+        float cloudDensity,
+        float fogDensity,
+        float windIntensity,
+        float tempCelsius,
+        Season season)
+    {
+        if (isPrecipitating || precipIntensity > 0.05f)
+        {
+            if (season == Season.Winter || tempCelsius <= 0.5f)
+            {
+                return WeatherKind.Snow;
+            }
+
+            if (precipIntensity >= 0.7f && windIntensity >= 0.5f)
+            {
+                return WeatherKind.Storm;
+            }
+
+            return WeatherKind.Rain;
+        }
+
+        if (fogDensity >= 0.4f)
+        {
+            return WeatherKind.Fog;
+        }
+
+        if (cloudDensity >= 0.75f)
+        {
+            return WeatherKind.Overcast;
+        }
+
+        if (cloudDensity >= 0.35f)
+        {
+            return WeatherKind.Cloudy;
+        }
+
+        return WeatherKind.Clear;
+    }
+
     public WeatherSnapshot GetWeather()
     {
         if (NativeHostBridge.IsInitialized)
@@ -261,13 +388,59 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
             var weatherMgr = GameObjectResolver.FindWeatherManager();
             if (weatherMgr != null && weatherMgr.IsValid)
             {
-                int rawKind = weatherMgr.TryGetProperty<int>("CurrentWeather", out int wk) ? wk : 0;
-                float temp = weatherMgr.TryGetProperty<float>("Temperature", out float t) ? t : 16f;
-                float wind = weatherMgr.TryGetProperty<float>("WindStrength", out float w) ? w : 0.2f;
-                float precip = weatherMgr.TryGetProperty<float>("Precipitation", out float p) ? p : 0f;
+                bool hasPrecipBool = weatherMgr.TryGetProperty<byte>("Precipitation", out byte precipBool);
+                bool isPrecipitating = hasPrecipBool && precipBool != 0;
 
-                var kind = Enum.IsDefined(typeof(WeatherKind), rawKind) ? (WeatherKind)rawKind : WeatherKind.Clear;
-                return new WeatherSnapshot(kind, temp, Math.Clamp(wind, 0f, 1f), Math.Clamp(precip, 0f, 1f));
+                float precipIntensity = 0f;
+                bool hasPrecipFloat = weatherMgr.TryGetProperty<float>("PrecipitationIntensity", out precipIntensity)
+                    || weatherMgr.TryGetProperty<float>("Precipitation", out precipIntensity);
+                if (!hasPrecipFloat && isPrecipitating)
+                {
+                    precipIntensity = 0.5f;
+                }
+
+                float temp = 16f;
+                if (weatherMgr.TryGetProperty<float>("WorldTemperature", out float wt) && float.IsFinite(wt))
+                {
+                    temp = wt;
+                }
+                else if (weatherMgr.TryGetProperty<int>("WorldTemperatureRep", out int wtr))
+                {
+                    temp = wtr;
+                }
+                else if (weatherMgr.TryGetProperty<float>("Temperature", out float lt) && float.IsFinite(lt))
+                {
+                    temp = lt;
+                }
+
+                float cloudDensity = weatherMgr.TryGetProperty<float>("CloudDensity", out float cd) && float.IsFinite(cd) ? cd : 0f;
+                float fogDensity = weatherMgr.TryGetProperty<float>("FogDensity", out float fd) && float.IsFinite(fd) ? fd : 0f;
+                float wind = 0.1f;
+                if (weatherMgr.TryGetProperty<float>("WindIntensity", out float wi) && float.IsFinite(wi))
+                {
+                    wind = wi;
+                }
+                else if (weatherMgr.TryGetProperty<float>("WindStrength", out float ws) && float.IsFinite(ws))
+                {
+                    wind = ws;
+                }
+
+                Season season = GetDateTime().Season;
+                WeatherKind kind;
+                if (hasPrecipBool || hasPrecipFloat || cloudDensity > 0f || fogDensity > 0f)
+                {
+                    kind = ClassifyWeather(isPrecipitating, precipIntensity, cloudDensity, fogDensity, wind, temp, season);
+                }
+                else if (weatherMgr.TryGetProperty<int>("CurrentWeather", out int wk) && Enum.IsDefined(typeof(WeatherKind), wk))
+                {
+                    kind = (WeatherKind)wk;
+                }
+                else
+                {
+                    kind = ClassifyWeather(isPrecipitating, precipIntensity, cloudDensity, fogDensity, wind, temp, season);
+                }
+
+                return new WeatherSnapshot(kind, temp, Math.Clamp(wind, 0f, 1f), Math.Clamp(precipIntensity, 0f, 1f));
             }
         }
 
@@ -301,19 +474,10 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
         float maxRadiusCm = maxRadiusMeters * 100f;
         float maxRadiusCmSq = maxRadiusCm * maxRadiusCm;
 
-        // 1) Check player village buildings (BP_MasterBuilding_C in 2.7.x, BP_MasterBuild_C in 2.1.x)
-        var buildings = cache.PlayerBuildings;
-        for (int i = 0; i < buildings.Length; i++)
-        {
-            float dx = worldLocation.X - buildings[i].X;
-            float dy = worldLocation.Y - buildings[i].Y;
-            if (dx * dx + dy * dy <= maxRadiusCmSq)
-            {
-                return cache.PlayerVillageName;
-            }
-        }
-
-        // 2) Check any live settlement/village marker actors if present in world
+        // 1) Check live settlement/village marker actors first (BP_Marker_Village_C etc.).
+        // In Medieval Dynasty 2.7.x, BP_MasterBuilding_C is the base class for NPC town buildings
+        // as well as player buildings, so checking live town markers first prevents Piastovia/Klonica/etc.
+        // from being misclassified as "Player Village".
         string? nearestLiveName = null;
         float bestLiveDistSq = maxRadiusCmSq;
         var markers = cache.LiveMarkers;
@@ -334,9 +498,27 @@ public sealed class WorldEnvironmentService : IWorldEnvironmentService, IDisposa
             return nearestLiveName;
         }
 
-        // 3) Fall back strictly to the active region's static settlement coordinate table
+        // 2) Fall back to static active region settlement coordinate table
         string activeRegion = IsOxbowMap(cache.ActiveMapName) ? "Oxbow" : "Valley";
-        return ResolveNearestSettlementFromCoordinates(worldLocation, activeRegion, maxRadiusMeters);
+        string? staticSettlement = ResolveNearestSettlementFromCoordinates(worldLocation, activeRegion, maxRadiusMeters);
+        if (!string.IsNullOrWhiteSpace(staticSettlement))
+        {
+            return staticSettlement;
+        }
+
+        // 3) Check player village buildings (BP_MasterBuilding_C in 2.7.x, BP_MasterBuild_C in 2.1.x)
+        var buildings = cache.PlayerBuildings;
+        for (int i = 0; i < buildings.Length; i++)
+        {
+            float dx = worldLocation.X - buildings[i].X;
+            float dy = worldLocation.Y - buildings[i].Y;
+            if (dx * dx + dy * dy <= maxRadiusCmSq)
+            {
+                return cache.PlayerVillageName;
+            }
+        }
+
+        return null;
     }
 
     private SettlementCacheSnapshot GetOrRefreshSettlementCache()

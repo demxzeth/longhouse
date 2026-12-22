@@ -81,7 +81,9 @@ void Logger::log(LhLogLevel level, std::string_view category, std::string_view m
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_log_file.is_open()) {
         g_log_file << line;
-        g_log_file.flush();
+        if (level >= LH_LOG_WARN) {
+            g_log_file.flush();
+        }
     }
     OutputDebugStringA(line.c_str());
 }

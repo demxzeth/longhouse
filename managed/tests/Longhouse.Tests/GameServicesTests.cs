@@ -223,6 +223,243 @@ public sealed class GameServicesTests
     }
 
     [Fact]
+    public void VillageService_ExtendedFieldsAndIssuesSummary_ComputeAccurately()
+    {
+        var issues = VillageService.BuildBuildingStatusIssues(
+            assignedWorkers: 0,
+            maxWorkers: 2,
+            assignedAnimals: 0,
+            maxAnimals: 4,
+            conditionPercent: 35f);
+        Assert.Equal(new[] { "no_worker", "no_animal", "needs_repair" }, issues);
+
+        var healthyIssues = VillageService.BuildBuildingStatusIssues(
+            assignedWorkers: 1,
+            maxWorkers: 2,
+            assignedAnimals: 2,
+            maxAnimals: 4,
+            conditionPercent: 80f);
+        Assert.Empty(healthyIssues);
+
+        // Residential/storage/decor actors must not be flagged as unstaffed workplaces (no_worker)
+        var houseIssues = VillageService.BuildBuildingStatusIssues(
+            assignedWorkers: 0,
+            maxWorkers: 2,
+            assignedAnimals: 0,
+            maxAnimals: 0,
+            conditionPercent: 100f,
+            buildingType: "BP_Building_SimpleHouse_C",
+            buildingName: "Simple House");
+        Assert.Empty(houseIssues);
+        Assert.False(VillageService.IsWorkplaceBuilding("BP_Building_Decor_Torch_C", "Torch"));
+        Assert.False(VillageService.IsWorkplaceBuilding("BP_Building_ResourceStorage_C", "Resource Storage"));
+        Assert.True(VillageService.IsWorkplaceBuilding("BP_Building_Woodshed_C", "Woodshed"));
+
+        var b1 = new VillageBuildingInfo(
+            ActorPtr: 0x100,
+            Name: "Barn",
+            BuildingType: "BP_Building_Barn_C",
+            Location: GameVector3.Zero,
+            AssignedWorkers: 0,
+            MaxWorkers: 2,
+            ProductionFocus: "",
+            ConditionPercent: 35f,
+            AssignedAnimals: 0,
+            MaxAnimals: 4,
+            StatusIssues: issues);
+
+        var summary = VillageService.BuildMissingSummary(
+            foodStock: 10f, foodDemandPerDay: 25f,
+            waterStock: 50f, waterDemandPerDay: 20f,
+            woodStock: 5f, woodDemandPerDay: 15f,
+            buildings: new[] { b1 });
+
+        Assert.Contains("low_food", summary);
+        Assert.DoesNotContain("low_water", summary);
+        Assert.Contains("low_wood", summary);
+        Assert.Contains("no_worker:1", summary);
+        Assert.Contains("no_animal:1", summary);
+        Assert.Contains("needs_repair:1", summary);
+
+        var snapshot = new VillageOverviewSnapshot(
+            VillageName: "MyVillage",
+            PopulationCount: 5,
+            BuildingCount: 1,
+            DynastyReputation: 120f,
+            TaxOwedCoins: 50,
+            Buildings: new[] { b1 },
+            FoodStock: 10f,
+            FoodDemandPerDay: 25f,
+            WaterStock: 50f,
+            WaterDemandPerDay: 20f,
+            WoodStock: 5f,
+            WoodDemandPerDay: 15f,
+            TotalWorkers: 0,
+            MaxWorkers: 2,
+            MaxBuildings: 20,
+            DevelopmentStage: "Hamlet",
+            MissingSummary: summary);
+
+        Assert.Equal("Hamlet", snapshot.DevelopmentStage);
+        Assert.Equal(20, snapshot.MaxBuildings);
+        Assert.Equal(2, snapshot.MaxWorkers);
+        Assert.Equal(summary, snapshot.MissingSummary);
+        Assert.Equal(0, snapshot.TaxDebtCoins);
+    }
+
+    [Fact]
+    public void VillageService_UiTextParsers_HandleLocalizedNumbersPairsAndTaxes()
+    {
+        Assert.True(VillageService.TryParseUiFloat("72162,0", out float f1));
+        Assert.Equal(72162f, f1, precision: 2);
+
+        Assert.True(VillageService.TryParseUiFloat("1\u00A0894,7/д", out float f2));
+        Assert.Equal(1894.7f, f2, precision: 1);
+
+        Assert.True(VillageService.TryParseUiFloat("24290.5", out float f3));
+        Assert.Equal(24290.5f, f3, precision: 1);
+
+        Assert.False(VillageService.TryParseUiFloat("—", out _));
+        Assert.False(VillageService.TryParseUiFloat("", out _));
+
+        Assert.True(VillageService.TryParsePair("119 / 119", out int w, out int mw));
+        Assert.Equal(119, w);
+        Assert.Equal(119, mw);
+
+        Assert.True(VillageService.TryParsePair("157/700", out int b, out int mb));
+        Assert.Equal(157, b);
+        Assert.Equal(700, mb);
+
+        Assert.False(VillageService.TryParsePair("119", out _, out _));
+
+        Assert.True(VillageService.TryParseTaxPair("10969,7 (0)", out float curTax, out int debtTax));
+        Assert.Equal(10969.7f, curTax, precision: 1);
+        Assert.Equal(0, debtTax);
+
+        Assert.True(VillageService.TryParseTaxPair("5400,0 (1250)", out float curTax2, out int debtTax2));
+        Assert.Equal(5400f, curTax2, precision: 1);
+        Assert.Equal(1250, debtTax2);
+
+        Assert.True(VillageService.TryParseTaxPair("3200", out float curTax3, out int debtTax3));
+        Assert.Equal(3200f, curTax3, precision: 1);
+        Assert.Equal(0, debtTax3);
+    }
+
+    [Fact]
+    public void VillageService_NormalizeDailyDemandFromManager_ScalesPerTickToDaily()
+    {
+        // 2.7.0.5 observed values: pop=135, food/water tick=6.31 -> 3786/day, wood tick=3.1578 -> 1894.68/day
+        Assert.Equal(3786f, VillageService.NormalizeDailyDemandFromManager(6.31f, 135), precision: 1);
+        Assert.Equal(1894.68f, VillageService.NormalizeDailyDemandFromManager(3.1578f, 135), precision: 1);
+
+        // Already-daily demand (>= pop * 2) is passed through untouched
+        Assert.Equal(3786f, VillageService.NormalizeDailyDemandFromManager(3786f, 135), precision: 1);
+
+        // Zero, negative, NaN, or pop < 2 guards
+        Assert.Equal(0f, VillageService.NormalizeDailyDemandFromManager(0f, 135));
+        Assert.Equal(0f, VillageService.NormalizeDailyDemandFromManager(-5f, 135));
+        Assert.Equal(0f, VillageService.NormalizeDailyDemandFromManager(float.NaN, 135));
+        Assert.Equal(5f, VillageService.NormalizeDailyDemandFromManager(5f, 1));
+    }
+
+    [Fact]
+    public void WorldEnvironmentService_ClassifyWeather_MapsAllConditions()
+    {
+        Assert.Equal(WeatherKind.Clear, WorldEnvironmentService.ClassifyWeather(false, 0f, 0.1f, 0.05f, 0.1f, 18f, Season.Summer));
+        Assert.Equal(WeatherKind.Cloudy, WorldEnvironmentService.ClassifyWeather(false, 0f, 0.5f, 0.05f, 0.2f, 16f, Season.Spring));
+        Assert.Equal(WeatherKind.Overcast, WorldEnvironmentService.ClassifyWeather(false, 0f, 0.85f, 0.05f, 0.2f, 12f, Season.Autumn));
+        Assert.Equal(WeatherKind.Fog, WorldEnvironmentService.ClassifyWeather(false, 0f, 0.9f, 0.5f, 0.1f, 10f, Season.Autumn));
+        Assert.Equal(WeatherKind.Rain, WorldEnvironmentService.ClassifyWeather(true, 0.4f, 0.8f, 0.1f, 0.2f, 12f, Season.Spring));
+        Assert.Equal(WeatherKind.Storm, WorldEnvironmentService.ClassifyWeather(true, 0.8f, 0.95f, 0.2f, 0.7f, 14f, Season.Summer));
+        Assert.Equal(WeatherKind.Snow, WorldEnvironmentService.ClassifyWeather(true, 0.3f, 0.8f, 0.1f, 0.2f, -3f, Season.Winter));
+        Assert.Equal(WeatherKind.Snow, WorldEnvironmentService.ClassifyWeather(false, 0.2f, 0.7f, 0.1f, 0.1f, 0.2f, Season.Autumn));
+    }
+
+    [Fact]
+    public void BuildingNameResolver_MatchesRussianAndEnglishAliases()
+    {
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_Kitchen_C", "кухня"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_Smithy_C", "кузница"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_ResourceStorage_C", "склад ресурсов"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_FoodStorage_C", "продовольственный склад"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_Woodshed_C", "хижина дровосека"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_Tavern_C", "корчма"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_MarketStall_C", "прилавок"));
+        Assert.True(BuildingNameResolver.MatchesQuery("BP_Building_FarmShed_C", "сарай фермера"));
+        Assert.False(BuildingNameResolver.MatchesQuery("BP_Building_Kitchen_C", "кузница"));
+
+        Assert.Equal("Kitchen", BuildingNameResolver.TryResolveCanonicalName("кухня"));
+        Assert.Equal("Smithy", BuildingNameResolver.TryResolveCanonicalName("Кузница"));
+        Assert.Equal("ResourceStorage", BuildingNameResolver.TryResolveCanonicalName("склад ресурсов"));
+    }
+
+    [Fact]
+    public void TradeService_ResolvePriceDirectionParam_PrefersIsPlayerOwnerAndIgnoresIsMarketSelling()
+    {
+        var params2705 = new List<TradeService.MetadataParamEntry>
+        {
+            new("ItemReference", 0, 56, "StructProperty"),
+            new("IsPlayerOwnerOfItem?", 56, 1, "BoolProperty"),
+            new("IsMarketSelling?", 57, 1, "BoolProperty"),
+            new("Price", 60, 4, "FloatProperty")
+        };
+
+        var (offset, trueMeansSell) = TradeService.ResolvePriceDirectionParam(params2705);
+        Assert.Equal(56, offset);
+        Assert.True(trueMeansSell);
+
+        var onlyMarketSelling = new List<TradeService.MetadataParamEntry>
+        {
+            new("IsMarketSelling?", 57, 1, "BoolProperty"),
+            new("Price", 60, 4, "FloatProperty")
+        };
+        var (missingOffset, _) = TradeService.ResolvePriceDirectionParam(onlyMarketSelling);
+        Assert.Equal(-1, missingOffset);
+    }
+
+    [Fact]
+    public void GameChatService_OperatesSafelyOffline()
+    {
+        NativeHostBridge.Reset();
+        var chat = new GameChatService();
+        Assert.False(chat.IsAvailable);
+        Assert.False(chat.SendChatMessage("System", "Hello"));
+        Assert.False(chat.SendSystemMessage("Notice", OverlayToastSeverity.Warning));
+        Assert.False(chat.SendChatMessage("System", ""));
+    }
+
+    [Fact]
+    public void NpcAnimationService_PlayNpcEmoteAndDumpCapabilities_WorkSafelyOffline()
+    {
+        NativeHostBridge.Reset();
+        var anim = new NpcAnimationService();
+
+        Assert.False(anim.PlayNpcEmote(0x1234, NpcEmoteKind.Wave, out string reason));
+        Assert.Equal("native_runtime_not_initialized", reason);
+
+        var caps = anim.DumpEmoteCapabilities();
+        Assert.NotEmpty(caps);
+        Assert.Contains("offline", caps[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PlayerService_IsRawUeActorName_FiltersTechnicalNames()
+    {
+        Assert.True(PlayerService.IsRawUeActorName(null));
+        Assert.True(PlayerService.IsRawUeActorName(""));
+        Assert.True(PlayerService.IsRawUeActorName("   "));
+        Assert.True(PlayerService.IsRawUeActorName("BP_PlayerCharacter_C_2147463912"));
+        Assert.True(PlayerService.IsRawUeActorName("BP_NPC_C_2147460726"));
+        Assert.True(PlayerService.IsRawUeActorName("Default__BP_PlayerCharacter_C"));
+        Assert.True(PlayerService.IsRawUeActorName("SK_Male_Body"));
+        Assert.True(PlayerService.IsRawUeActorName("SomeClass_C_12345"));
+
+        Assert.False(PlayerService.IsRawUeActorName("Racimir"));
+        Assert.False(PlayerService.IsRawUeActorName("Староста"));
+        Assert.False(PlayerService.IsRawUeActorName("Oleg"));
+    }
+
+    [Fact]
     public void AllGameServices_RegisterAndOperateSafely_WhenNativeRuntimeOffline()
     {
         NativeHostBridge.Reset();
@@ -686,11 +923,20 @@ public sealed class GameServicesTests
         Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Horse_Idle", null));
         Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Wolf_Attack", null));
         Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Player_FPP_Wave", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Fists_Idle_FP", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_NPC_Stagger_Front", null));
+        Assert.True(NpcAnimationService.IsExcludedNpcMontage("AM_Axe_Attack_01", null));
         Assert.True(NpcAnimationService.IsExcludedNpcMontage("Boar_Run", null));
         Assert.True(NpcAnimationService.IsExcludedNpcMontage("Bear_Roar", "/Game/Animations/Animals/Bear_Roar"));
 
         Assert.False(NpcAnimationService.IsExcludedNpcMontage("AM_NPC_Wave", null));
         Assert.False(NpcAnimationService.IsExcludedNpcMontage("NPC_Greeting_Montage", null));
+
+        var symbols = NpcAnimationService.ExtractMatchingMetadataSymbols(
+            """{"functions":[{"name":"PlayEmote"},{"name":"MoveTo"}],"properties":[{"name":"CurrentMontage"},{"name":"Health"}]}""",
+            "Emote",
+            "Montage");
+        Assert.Equal(new[] { "UFunction: PlayEmote", "FProperty: CurrentMontage" }, symbols);
 
         Assert.Equal(
             "NPC_Greet_01",

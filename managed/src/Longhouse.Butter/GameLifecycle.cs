@@ -12,6 +12,7 @@ public enum Season
 
 /// <summary>
 /// UE4.27 <c>ST_Time</c> struct layout (24 bytes) on <c>BP_TimeManager_C.Time</c>.
+/// Verified in Medieval Dynasty 2.7.0.5: Hour, Minute, Second, Day, Season, Year.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct StGameTime
@@ -19,11 +20,11 @@ public struct StGameTime
     public int Hour;
     public int Minute;
     public int Second;
-    public int Season;
     public int Day;
+    public int Season;
     public int Year;
 
-    public int NormalizedDay => Day == 0 ? 1 : Day;
+    public int NormalizedDay => Day <= 0 ? 1 : Day;
 
     public bool IsValid => Year is >= 1 and <= 10000
         && Season is >= 0 and <= 3

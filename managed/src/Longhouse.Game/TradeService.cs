@@ -56,6 +56,12 @@ public interface ITradeService
 /// </summary>
 public sealed class TradeService : ITradeService, IDisposable
 {
+    private const string CalcItemTradePriceFallback =
+        "Function /Game/Blueprints/Components/InventoryComponent.InventoryComponent_C:CalculateItemTradePricePerUnit";
+    private const string TradingBuyPriceDecreaseFallback =
+        "Function /Game/Blueprints/UI/Trading/UI_Trading.UI_Trading_C:GetItemBuyPriceDecrease";
+    private const string TradingSellPriceIncreaseFallback =
+        "Function /Game/Blueprints/UI/Trading/UI_Trading.UI_Trading_C:GetItemSellPriceIncrease";
     private const string TradingFinalizeTradeFallback =
         "Function /Game/Blueprints/UI/Trading/UI_Trading.UI_Trading_C:FinalizeTrade";
     private const string TradingTradeItemFallback =
@@ -112,7 +118,7 @@ public sealed class TradeService : ITradeService, IDisposable
         int DirectionOffset,
         bool DirectionTrueMeansSell);
 
-    private sealed record MetadataParamEntry(string Name, int Offset, int Size, string? Type);
+    internal sealed record MetadataParamEntry(string Name, int Offset, int Size, string? Type);
 
     private sealed class PriceModifierEntry
     {
@@ -155,6 +161,8 @@ public sealed class TradeService : ITradeService, IDisposable
     private nint _activeTradingTraderWidget;
     private nint _activeTradingWidget;
     private nint _activeMerchantPtr;
+    private nint _lastModifiedMerchantPtr;
+    private int _priceAdjustLogged;
     private int _refreshingUi;
     private bool _disposed;
 
@@ -251,6 +259,10 @@ public sealed class TradeService : ITradeService, IDisposable
         lock (_gate)
         {
             _modifiers.Add(entry);
+            if (merchantActorPtr != 0)
+            {
+                Volatile.Write(ref _lastModifiedMerchantPtr, merchantActorPtr);
+            }
         }
 
         TryRefreshActiveTradeUi();
@@ -311,12 +323,25 @@ public sealed class TradeService : ITradeService, IDisposable
 
     private void TryRegisterTradeHooks(UFunctionHookRegistry hooks)
     {
-        // 1. Live unit price calculation hook on InventoryComponent_C (Postfix).
+        // 1. Live unit price calculation hook on InventoryComponent_C (Postfix) — canonical 2.7.0.5 path.
         TryAttachHook(
             hooks,
-            ResolveFunctionHookName("InventoryComponent_C", "CalculateItemTradePricePerUnit", "CalculateItemTradePricePerUnit"),
+            ResolveFunctionHookName("InventoryComponent_C", "CalculateItemTradePricePerUnit", CalcItemTradePriceFallback),
             UFunctionHookPhase.Postfix,
             OnCalculateItemTradePricePerUnit);
+
+        // 2. UI_Trading_C buy/sell modifier hooks (logging / fallback only — avoids double-application).
+        TryAttachHook(
+            hooks,
+            ResolveFunctionHookName("UI_Trading_C", "GetItemBuyPriceDecrease", TradingBuyPriceDecreaseFallback),
+            UFunctionHookPhase.Postfix,
+            OnTradingBuySellDeltaHook);
+
+        TryAttachHook(
+            hooks,
+            ResolveFunctionHookName("UI_Trading_C", "GetItemSellPriceIncrease", TradingSellPriceIncreaseFallback),
+            UFunctionHookPhase.Postfix,
+            OnTradingBuySellDeltaHook);
 
         // 2. Live UI_Trading_C transaction completion hooks (Postfix).
         TryAttachHook(
@@ -429,6 +454,12 @@ public sealed class TradeService : ITradeService, IDisposable
         if (activeMerchant == 0 && hasMerchantScopedModifier)
         {
             activeMerchant = ResolveActiveMerchantPtr(null);
+            if (activeMerchant == 0)
+            {
+                // Fallback: use the merchant whose price modifier was most recently applied during dialogue bargaining.
+                activeMerchant = Volatile.Read(ref _lastModifiedMerchantPtr);
+            }
+
             if (activeMerchant != 0)
             {
                 Volatile.Write(ref _activeMerchantPtr, activeMerchant);
@@ -472,7 +503,12 @@ public sealed class TradeService : ITradeService, IDisposable
             float basePrice = *(float*)pricePtr;
             if (basePrice > 0f && !float.IsNaN(basePrice) && !float.IsInfinity(basePrice))
             {
-                *(float*)pricePtr = ApplyPriceMultiplier(basePrice, multiplier);
+                float adjusted = ApplyPriceMultiplier(basePrice, multiplier);
+                *(float*)pricePtr = adjusted;
+                if (Interlocked.Exchange(ref _priceAdjustLogged, 1) == 0)
+                {
+                    _logger.Info($"[Trade] Adjusted price: selling={isPlayerSelling}, base={basePrice:0.##}, mult={multiplier:0.###}, adjusted={adjusted:0.##}, merchant=0x{activeMerchant:X}");
+                }
             }
         }
         else if (layout.PriceKind == PriceParamKind.Int)
@@ -480,7 +516,12 @@ public sealed class TradeService : ITradeService, IDisposable
             int basePrice = *(int*)pricePtr;
             if (basePrice > 0)
             {
-                *(int*)pricePtr = ApplyPriceMultiplierInt(basePrice, multiplier);
+                int adjusted = ApplyPriceMultiplierInt(basePrice, multiplier);
+                *(int*)pricePtr = adjusted;
+                if (Interlocked.Exchange(ref _priceAdjustLogged, 1) == 0)
+                {
+                    _logger.Info($"[Trade] Adjusted price: selling={isPlayerSelling}, base={basePrice}, mult={multiplier:0.###}, adjusted={adjusted}, merchant=0x{activeMerchant:X}");
+                }
             }
         }
         else
@@ -489,13 +530,33 @@ public sealed class TradeService : ITradeService, IDisposable
             int asInt = *(int*)pricePtr;
             if (!float.IsNaN(asFloat) && !float.IsInfinity(asFloat) && asFloat >= 0.01f && asFloat <= 10_000_000f)
             {
-                *(float*)pricePtr = ApplyPriceMultiplier(asFloat, multiplier);
+                float adjusted = ApplyPriceMultiplier(asFloat, multiplier);
+                *(float*)pricePtr = adjusted;
+                if (Interlocked.Exchange(ref _priceAdjustLogged, 1) == 0)
+                {
+                    _logger.Info($"[Trade] Adjusted price: selling={isPlayerSelling}, base={asFloat:0.##}, mult={multiplier:0.###}, adjusted={adjusted:0.##}, merchant=0x{activeMerchant:X}");
+                }
             }
             else if (asInt > 0 && asInt <= 10_000_000)
             {
-                *(int*)pricePtr = ApplyPriceMultiplierInt(asInt, multiplier);
+                int adjusted = ApplyPriceMultiplierInt(asInt, multiplier);
+                *(int*)pricePtr = adjusted;
+                if (Interlocked.Exchange(ref _priceAdjustLogged, 1) == 0)
+                {
+                    _logger.Info($"[Trade] Adjusted price: selling={isPlayerSelling}, base={asInt}, mult={multiplier:0.###}, adjusted={adjusted}, merchant=0x{activeMerchant:X}");
+                }
             }
         }
+    }
+
+    private void OnTradingBuySellDeltaHook(UFunctionHookContext ctx)
+    {
+        if (_disposed || ctx.UObject == 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _activeTradingWidget, ctx.UObject);
     }
 
     private void OnTradingTraderUiHook(UFunctionHookContext ctx)
@@ -1047,33 +1108,7 @@ public sealed class TradeService : ITradeService, IDisposable
                 }
             }
 
-            int dirOffset = -1;
-            bool dirTrueMeansSell = false;
-            foreach (var p in props)
-            {
-                if (p.Size != 1)
-                {
-                    continue;
-                }
-
-                if (p.Name.Contains("IsSelling", StringComparison.OrdinalIgnoreCase) ||
-                    p.Name.Contains("Sell", StringComparison.OrdinalIgnoreCase))
-                {
-                    dirOffset = p.Offset;
-                    dirTrueMeansSell = true;
-                    break;
-                }
-
-                if (p.Name.Contains("IsBuying", StringComparison.OrdinalIgnoreCase) ||
-                    p.Name.Contains("PlayerBuys", StringComparison.OrdinalIgnoreCase) ||
-                    p.Name.Contains("IsTrader", StringComparison.OrdinalIgnoreCase) ||
-                    p.Name.Contains("Buy", StringComparison.OrdinalIgnoreCase))
-                {
-                    dirOffset = p.Offset;
-                    dirTrueMeansSell = false;
-                    break;
-                }
-            }
+            var (dirOffset, dirTrueMeansSell) = ResolvePriceDirectionParam(props);
 
             return new PriceCalcFuncLayout(
                 priceParam?.Offset ?? -1,
@@ -1081,6 +1116,57 @@ public sealed class TradeService : ITradeService, IDisposable
                 dirOffset,
                 dirTrueMeansSell);
         });
+    }
+
+    /// <summary>
+    /// Resolves which bool parameter represents trade direction on <c>CalculateItemTradePricePerUnit</c>.
+    /// In Medieval Dynasty 2.7.0.5, <c>IsPlayerOwnerOfItem?</c> (off=56) is <c>true</c> when the player
+    /// is selling, whereas <c>IsMarketSelling?</c> (off=57) must be ignored.
+    /// </summary>
+    internal static (int DirectionOffset, bool DirectionTrueMeansSell) ResolvePriceDirectionParam(
+        IReadOnlyList<MetadataParamEntry> props)
+    {
+        // 1. Exact 2.7.0.5 priority: IsPlayerOwnerOfItem? (true = player sells).
+        for (int i = 0; i < props.Count; i++)
+        {
+            var p = props[i];
+            if (p.Size == 1 && p.Name.StartsWith("IsPlayerOwnerOfItem", StringComparison.OrdinalIgnoreCase))
+            {
+                return (p.Offset, true);
+            }
+        }
+
+        // 2. Fallback scan, explicitly ignoring IsMarketSelling*.
+        for (int i = 0; i < props.Count; i++)
+        {
+            var p = props[i];
+            if (p.Size != 1)
+            {
+                continue;
+            }
+
+            if (p.Name.Contains("IsMarketSelling", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (p.Name.Contains("IsSelling", StringComparison.OrdinalIgnoreCase) ||
+                p.Name.Contains("PlayerSells", StringComparison.OrdinalIgnoreCase) ||
+                p.Name.Contains("Sell", StringComparison.OrdinalIgnoreCase))
+            {
+                return (p.Offset, true);
+            }
+
+            if (p.Name.Contains("IsBuying", StringComparison.OrdinalIgnoreCase) ||
+                p.Name.Contains("PlayerBuys", StringComparison.OrdinalIgnoreCase) ||
+                p.Name.Contains("IsTrader", StringComparison.OrdinalIgnoreCase) ||
+                p.Name.Contains("Buy", StringComparison.OrdinalIgnoreCase))
+            {
+                return (p.Offset, false);
+            }
+        }
+
+        return (-1, false);
     }
 
     private static List<MetadataParamEntry> ReadFunctionMetadataParams(nint fnPtr)

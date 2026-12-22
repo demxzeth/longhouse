@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Longhouse.Butter;
 using Longhouse.Core;
 using Longhouse.Interop;
@@ -61,6 +62,31 @@ public sealed class SampleModEntry : ModBase
                     Config.Save(_config);
                     Logger.Info($"StaminaMultiplier updated to {newValue:F1}");
                 });
+
+            const string aboutCategory = "О моде / About";
+            settings.RegisterButton(
+                Context.Manifest.Id,
+                "AboutAuthor",
+                "Автор: demxzeth",
+                () => OpenUrl("https://github.com/demxzeth"),
+                category: aboutCategory,
+                tooltip: "https://github.com/demxzeth");
+
+            settings.RegisterButton(
+                Context.Manifest.Id,
+                "AboutGitHub",
+                "GitHub: demxzeth/longhouse",
+                () => OpenUrl("https://github.com/demxzeth/longhouse"),
+                category: aboutCategory,
+                tooltip: "https://github.com/demxzeth/longhouse");
+
+            settings.RegisterButton(
+                Context.Manifest.Id,
+                "AboutNexus",
+                "Nexus Mods (#173)",
+                () => OpenUrl("https://www.nexusmods.com/medievaldynasty/mods/173"),
+                category: aboutCategory,
+                tooltip: "https://www.nexusmods.com/medievaldynasty/mods/173");
         }
 
         if (Context.Services.GetService(typeof(UFunctionHookRegistry)) is UFunctionHookRegistry hooks)
@@ -115,5 +141,17 @@ public sealed class SampleModEntry : ModBase
         _ufuncHook?.Dispose();
         _seasonSub?.Dispose();
         Logger.Info("SampleMod unloaded.");
+    }
+
+    private void OpenUrl(string url)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Failed to open URL '{url}': {ex.Message}");
+        }
     }
 }

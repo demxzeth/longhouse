@@ -10,10 +10,10 @@ public class AbiStructLayoutTests
     public unsafe void LhHostApi_MatchesNativeWin64SizeAndAlignment()
     {
         // native/include/longhouse/abi.h:
-        // static_assert(sizeof(LhHostApi) == 8 + 57 * sizeof(void*));
-        int expectedSize = 8 + 57 * nint.Size;
+        // static_assert(sizeof(LhHostApi) == 8 + 65 * sizeof(void*));
+        int expectedSize = 8 + 65 * nint.Size;
         Assert.Equal(expectedSize, sizeof(LhHostApi));
-        Assert.Equal(464, sizeof(LhHostApi));
+        Assert.Equal(528, sizeof(LhHostApi));
     }
 
     [Fact]

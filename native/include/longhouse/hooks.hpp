@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -112,6 +113,10 @@ private:
     std::vector<UFunctionHookEntry> ufunc_hooks_;
     std::unordered_set<void*> unhooked_ufunc_cache_;
     FunctionNameResolver name_resolver_;
+    std::atomic<bool> has_custom_name_resolver_{false};
+    std::mutex ufunc_dispatch_mutex_;
+    std::condition_variable ufunc_dispatch_cv_;
+    int32_t active_ufunc_dispatches_ = 0;
 
     std::mutex native_mutex_;
     bool native_backend_initialized_ = false;

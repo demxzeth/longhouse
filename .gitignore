@@ -31,6 +31,7 @@ project.lock.json
 # Longhouse runtime & local game deployment artifacts
 dist/
 native/build/
+native/build_z/
 Longhouse/Logs/
 Longhouse/Cache/
 Longhouse/SDK/

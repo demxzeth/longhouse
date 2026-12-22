@@ -28,6 +28,15 @@ public sealed record ModDropdownSetting(
     IReadOnlyList<string> Options,
     int SelectedIndex);
 
+public sealed record ModButtonSetting(
+    string ModId,
+    string Key,
+    string Label,
+    string? Category = null,
+    string? Tooltip = null);
+
+public sealed record ModSettingMeta(string? Category, string? Tooltip);
+
 public interface IModSettingsService
 {
     void RegisterBool(string modId, string key, string label, bool defaultValue, Action<bool>? onChanged = null);
@@ -54,10 +63,21 @@ public interface IModSettingsService
         IReadOnlyList<string> options,
         int defaultIndex,
         Action<int, string>? onChanged = null);
+    void RegisterButton(
+        string modId,
+        string key,
+        string label,
+        Action onClicked,
+        string? category = null,
+        string? tooltip = null);
+    void SetSettingMetadata(string modId, string key, string? category, string? tooltip);
+    ModSettingMeta? GetSettingMetadata(string modId, string key);
+    bool InvokeButton(string modId, string key);
     IReadOnlyList<ModBoolSetting> GetBoolSettings(string modId);
     IReadOnlyList<ModFloatSetting> GetFloatSettings(string modId);
     IReadOnlyList<ModStringSetting> GetStringSettings(string modId);
     IReadOnlyList<ModDropdownSetting> GetDropdownSettings(string modId);
+    IReadOnlyList<ModButtonSetting> GetButtonSettings(string modId);
     void ResetToDefaults(string modId);
 }
 
@@ -67,11 +87,14 @@ public sealed class ModSettingsService : IModSettingsService
     private sealed record FloatEntry(ModFloatSetting Setting, float DefaultValue, Action<float>? OnChanged);
     private sealed record StringEntry(ModStringSetting Setting, string DefaultValue, Action<string>? OnChanged);
     private sealed record DropdownEntry(ModDropdownSetting Setting, int DefaultIndex, Action<int, string>? OnChanged);
+    private sealed record ButtonEntry(ModButtonSetting Setting, Action OnClicked);
 
     private readonly ConcurrentDictionary<(string ModId, string Key), BoolEntry> _boolSettings = new();
     private readonly ConcurrentDictionary<(string ModId, string Key), FloatEntry> _floatSettings = new();
     private readonly ConcurrentDictionary<(string ModId, string Key), StringEntry> _stringSettings = new();
     private readonly ConcurrentDictionary<(string ModId, string Key), DropdownEntry> _dropdownSettings = new();
+    private readonly ConcurrentDictionary<(string ModId, string Key), ButtonEntry> _buttonSettings = new();
+    private readonly ConcurrentDictionary<(string ModId, string Key), ModSettingMeta> _metadata = new();
 
     public void RegisterBool(string modId, string key, string label, bool defaultValue, Action<bool>? onChanged = null)
     {
@@ -210,6 +233,69 @@ public sealed class ModSettingsService : IModSettingsService
 
     public IReadOnlyList<ModDropdownSetting> GetDropdownSettings(string modId)
         => _dropdownSettings.Values
+            .Select(e => e.Setting)
+            .Where(s => string.Equals(s.ModId, modId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+    public void RegisterButton(
+        string modId,
+        string key,
+        string label,
+        Action onClicked,
+        string? category = null,
+        string? tooltip = null)
+    {
+        if (string.IsNullOrWhiteSpace(modId)) throw new ArgumentException("modId cannot be empty.", nameof(modId));
+        if (string.IsNullOrWhiteSpace(key)) throw new ArgumentException("key cannot be empty.", nameof(key));
+        ArgumentNullException.ThrowIfNull(onClicked);
+
+        var setting = new ModButtonSetting(modId, key, label, category, tooltip);
+        _buttonSettings[(modId, key)] = new ButtonEntry(setting, onClicked);
+        if (!string.IsNullOrWhiteSpace(category) || !string.IsNullOrWhiteSpace(tooltip))
+        {
+            _metadata[(modId, key)] = new ModSettingMeta(category, tooltip);
+        if (!string.IsNullOrWhiteSpace(category) && NativeHostBridge.IsInitialized)
+        {
+            NativeHostBridge.SetModSettingCategory(modId, key, category);
+        }
+        }
+
+        if (NativeHostBridge.IsInitialized)
+        {
+            NativeHostBridge.RegisterModButtonSetting(modId, key, label, category, tooltip, onClicked);
+        }
+    }
+
+    public void SetSettingMetadata(string modId, string key, string? category, string? tooltip)
+    {
+        if (string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(key))
+        {
+            return;
+        }
+
+        _metadata[(modId, key)] = new ModSettingMeta(category, tooltip);
+        if (!string.IsNullOrWhiteSpace(category) && NativeHostBridge.IsInitialized)
+        {
+            NativeHostBridge.SetModSettingCategory(modId, key, category);
+        }
+    }
+
+    public ModSettingMeta? GetSettingMetadata(string modId, string key)
+        => _metadata.TryGetValue((modId, key), out var meta) ? meta : null;
+
+    public bool InvokeButton(string modId, string key)
+    {
+        if (_buttonSettings.TryGetValue((modId, key), out var entry))
+        {
+            entry.OnClicked();
+            return true;
+        }
+
+        return false;
+    }
+
+    public IReadOnlyList<ModButtonSetting> GetButtonSettings(string modId)
+        => _buttonSettings.Values
             .Select(e => e.Setting)
             .Where(s => string.Equals(s.ModId, modId, StringComparison.OrdinalIgnoreCase))
             .ToList();

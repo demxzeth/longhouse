@@ -38,7 +38,10 @@ public sealed record NpcSnapshot(
     IReadOnlyDictionary<PlayerSkillType, float> Skills,
     string? PartnerName = null,
     IReadOnlyList<string>? ChildrenNames = null,
-    bool IsMerchant = false);
+    bool IsMerchant = false,
+    bool IsPregnant = false,
+    bool IsPartnerPregnant = false,
+    string? PregnantRelativeName = null);
 
 /// <summary>
 /// Event payload emitted when the player gives a gift item to an NPC.
@@ -144,6 +147,9 @@ public sealed class NpcService : INpcService, IDisposable
     private readonly IDialogueUiService? _dialogueUi;
     private readonly ILogger _logger;
     private readonly List<IDisposable> _hooks = new();
+    private IDisposable? _saveLoadedSub;
+    private int _npcMetaDumped;
+    private int _npcProbeLogged;
     private bool _disposed;
 
     public event Action<GiftGivenToNpcEvent>? GiftGivenToNpc;
@@ -165,6 +171,11 @@ public sealed class NpcService : INpcService, IDisposable
         if (hooks != null && NativeHostBridge.IsInitialized)
         {
             TryRegisterGiftHooks(hooks);
+        }
+
+        if (_eventBus != null)
+        {
+            _saveLoadedSub = _eventBus.Subscribe<SaveLoadedEvent>(_ => Interlocked.Exchange(ref _npcProbeLogged, 0));
         }
     }
 
@@ -370,6 +381,7 @@ public sealed class NpcService : INpcService, IDisposable
 
         var statsComp = GameObjectResolver.GetStatsComponent(npc);
         var relComp = GameObjectResolver.GetRelationsComponent(npc);
+        DumpNpcMetadataOnce(npc, relComp, statsComp);
 
         string displayName = ResolveNpcDisplayName(npc, statsComp);
         NpcGender gender = ResolveNpcGender(npc, statsComp);
@@ -386,8 +398,9 @@ public sealed class NpcService : INpcService, IDisposable
         string role = npc.TryGetStringProperty("ProfessionName", out var prof) && !string.IsNullOrEmpty(prof)
             ? prof
             : (npc.TryGetStringProperty("Role", out var r) ? r : "Villager");
-        bool isPlayerVillager = (npc.TryGetProperty<byte>("bIsPlayerVillager", out byte pv) && pv != 0)
-            || (relComp != null && relComp.IsValid && relComp.TryGetProperty<byte>("bIsPlayerVillager", out byte rpv) && rpv != 0);
+        bool isPlayerVillager = ResolveIsPlayerVillager(npc, relComp, statsComp);
+        bool isPregnant = ResolveIsPregnant(npc, relComp, statsComp, role);
+        LogNpcProbeOnce(displayName, npc, relComp, statsComp, isPregnant, isPlayerVillager);
 
         var loc = GameObjectResolver.GetActorLocation(npc);
         string villageName = ResolveNpcVillageName(npc, relComp, isPlayerVillager, loc);
@@ -400,7 +413,7 @@ public sealed class NpcService : INpcService, IDisposable
         }
 
         string persistentId = ComputeStablePersistentId(displayName, gender, birthYear);
-        var (partnerName, childrenNames) = ResolveNpcFamily(relComp);
+        var (partnerName, childrenNames, isPartnerPregnant, pregnantRelativeName) = ResolveNpcFamily(relComp);
 
         return new NpcSnapshot(
             npcActorPtr,
@@ -418,7 +431,10 @@ public sealed class NpcService : INpcService, IDisposable
             skills,
             partnerName,
             childrenNames,
-            IsMerchant: isMerchant);
+            IsMerchant: isMerchant,
+            IsPregnant: isPregnant,
+            IsPartnerPregnant: isPartnerPregnant,
+            PregnantRelativeName: pregnantRelativeName);
     }
 
     public NpcSnapshot? FindByPersistentId(string persistentNpcId)
@@ -456,17 +472,35 @@ public sealed class NpcService : INpcService, IDisposable
             return Array.Empty<NpcSnapshot>();
         }
 
+        // Fast path: filter by squared distance BEFORE constructing heavy NpcSnapshot objects.
+        var playerLoc = GameObjectResolver.GetActorLocation(player);
         float radiusCm = radiusMeters * 100f;
-        var nearby = UWorldQuery.FindActorsInRadius(player, radiusCm, GameObjectResolver.NpcBaseClassName);
-        if (nearby.Count == 0)
+        float radiusCmSq = radiusCm * radiusCm;
+        var allNpcs = GameObjectResolver.FindLiveInstances(GameObjectResolver.NpcBaseClassName);
+        if (allNpcs.Count == 0)
         {
             return Array.Empty<NpcSnapshot>();
         }
 
-        var results = new List<NpcSnapshot>(nearby.Count);
-        foreach (var entry in nearby)
+        var results = new List<NpcSnapshot>();
+        for (int i = 0; i < allNpcs.Count; i++)
         {
-            var snap = GetFromActor(entry.Actor.Address);
+            var actor = allNpcs[i];
+            if (!actor.IsValid || actor.Address == player.Address)
+            {
+                continue;
+            }
+
+            var loc = GameObjectResolver.GetActorLocation(actor);
+            float dx = loc.X - playerLoc.X;
+            float dy = loc.Y - playerLoc.Y;
+            float dz = loc.Z - playerLoc.Z;
+            if (dx * dx + dy * dy + dz * dz > radiusCmSq)
+            {
+                continue;
+            }
+
+            var snap = GetFromActor(actor.Address);
             if (snap != null && !GameObjectResolver.IsRawUninitializedNpcName(snap.DisplayName))
             {
                 results.Add(snap);
@@ -795,21 +829,50 @@ public sealed class NpcService : INpcService, IDisposable
         return false;
     }
 
-    private static (string? PartnerName, IReadOnlyList<string> ChildrenNames) ResolveNpcFamily(UObject? relComp)
+    private static (string? PartnerName, IReadOnlyList<string> ChildrenNames, bool IsPartnerPregnant, string? PregnantRelativeName) ResolveNpcFamily(UObject? relComp)
     {
         if (relComp == null || !relComp.IsValid)
         {
-            return (null, Array.Empty<string>());
+            return (null, Array.Empty<string>(), false, null);
         }
 
         string? partnerName = null;
+        bool isPartnerPregnant = false;
+        string? pregnantRelativeName = null;
+
         var partner = relComp.GetObjectProperty("Partner");
         if (partner != null && partner.IsValid)
         {
-            string resolved = ResolveNpcDisplayName(partner, GameObjectResolver.GetStatsComponent(partner));
+            var partnerStats = GameObjectResolver.GetStatsComponent(partner);
+            var partnerRel = GameObjectResolver.GetRelationsComponent(partner);
+            string resolved = ResolveNpcDisplayName(partner, partnerStats);
             if (!GameObjectResolver.IsRawUninitializedNpcName(resolved))
             {
                 partnerName = resolved;
+            }
+
+            if (ResolveIsPregnant(partner, partnerRel, partnerStats, string.Empty))
+            {
+                isPartnerPregnant = true;
+                pregnantRelativeName = partnerName;
+            }
+        }
+
+        if (!isPartnerPregnant)
+        {
+            var mother = relComp.GetObjectProperty("Mother");
+            if (mother != null && mother.IsValid)
+            {
+                var motherStats = GameObjectResolver.GetStatsComponent(mother);
+                var motherRel = GameObjectResolver.GetRelationsComponent(mother);
+                if (ResolveIsPregnant(mother, motherRel, motherStats, string.Empty))
+                {
+                    string motherName = ResolveNpcDisplayName(mother, motherStats);
+                    if (!GameObjectResolver.IsRawUninitializedNpcName(motherName))
+                    {
+                        pregnantRelativeName = motherName;
+                    }
+                }
             }
         }
 
@@ -840,7 +903,7 @@ public sealed class NpcService : INpcService, IDisposable
             }
         }
 
-        return (partnerName, childrenNames);
+        return (partnerName, childrenNames, isPartnerPregnant, pregnantRelativeName);
     }
 
     private static int ResolveNpcAffection(UObject npc, UObject? relComp)
@@ -906,6 +969,192 @@ public sealed class NpcService : INpcService, IDisposable
         }
 
         return npc.TryGetProperty<int>("Mood", out int npcMood) ? Math.Clamp(npcMood, -100, 100) : 0;
+    }
+
+    private static readonly string[] PlayerVillagerBoolProps =
+    [
+        "bIsPlayerVillager",
+        "IsPlayerVillager",
+        "IsInPlayerVillage",
+        "bIsVillager",
+        "IsVillager",
+        "BelongsToPlayerVillage",
+        "IsPlayerOwned",
+        "IsRecruited",
+        "bRecruited",
+        "IsInVillage"
+    ];
+
+    private void DumpNpcMetadataOnce(UObject npc, UObject? relComp, UObject? statsComp)
+    {
+        if (Interlocked.Exchange(ref _npcMetaDumped, 1) != 0)
+        {
+            return;
+        }
+
+        DumpClassMetadataOnce("BP_NPC", npc.GetClass());
+        DumpClassMetadataOnce("RelationshipComponent", relComp?.GetClass());
+        DumpClassMetadataOnce("StatsComponent", statsComp?.GetClass());
+    }
+
+    private void DumpClassMetadataOnce(string label, UClass? uclass)
+    {
+        if (uclass == null || !uclass.IsValid)
+        {
+            return;
+        }
+
+        string? meta = uclass.ExportMetadataJson();
+        if (!string.IsNullOrWhiteSpace(meta))
+        {
+            _logger.Info($"[NpcService] {label} metadata dumped ({meta.Length} chars).");
+            _logger.Debug($"[NpcService] {label} metadata: {meta}");
+        }
+    }
+
+    private void LogNpcProbeOnce(string displayName, UObject npc, UObject? relComp, UObject? statsComp, bool isPregnant, bool isPlayerVillager)
+    {
+        if (Interlocked.Exchange(ref _npcProbeLogged, 1) != 0)
+        {
+            return;
+        }
+
+        byte charType = 255;
+        bool hasCharType = statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<byte>("CharacterType", out charType);
+        float mood = float.NaN;
+        if (statsComp != null && statsComp.IsValid)
+        {
+            statsComp.TryGetProperty<float>("CurrentMood", out mood);
+        }
+
+        bool hasIsPregByte = relComp != null && relComp.IsValid && relComp.TryGetProperty<byte>("IsPregnant", out byte isPregByte);
+        byte rawIsPregByte = hasIsPregByte && relComp != null ? (relComp.TryGetProperty<byte>("IsPregnant", out byte pb) ? pb : (byte)0) : (byte)0;
+        bool hasTimeToBirth = relComp != null && relComp.IsValid && relComp.TryGetProperty<int>("TimeToBirth", out int timeToBirth);
+        int rawTimeToBirth = hasTimeToBirth && relComp != null ? (relComp.TryGetProperty<int>("TimeToBirth", out int tb) ? tb : 0) : 0;
+
+        bool hasNpcOwn = npc.TryGetProperty<byte>("Ownership", out byte npcOwn);
+        bool hasOutsideOwn = npc.TryGetProperty<byte>("OutsideOwnership", out byte outsideOwn);
+        bool hasPlayerOwn = GameObjectResolver.TryGetPlayerOwnership(out byte playerOwn);
+
+        var houseRef = npc.GetObjectProperty("HouseReference")
+            ?? (relComp != null && relComp.IsValid ? relComp.GetObjectProperty("HouseReference") : null);
+        var workRef = npc.GetObjectProperty("WorkPlaceReference")
+            ?? npc.GetObjectProperty("WorkplaceReference")
+            ?? (relComp != null && relComp.IsValid ? relComp.GetObjectProperty("WorkPlaceReference") : null);
+
+        string houseOwnStr = houseRef != null && houseRef.IsValid && houseRef.TryGetProperty<byte>("Ownership", out byte hOwn)
+            ? hOwn.ToString(CultureInfo.InvariantCulture)
+            : "n/a";
+        string workOwnStr = workRef != null && workRef.IsValid && workRef.TryGetProperty<byte>("Ownership", out byte wOwn)
+            ? wOwn.ToString(CultureInfo.InvariantCulture)
+            : "n/a";
+
+        _logger.Info($"[NpcService] Probe '{displayName}': CharacterType={(hasCharType ? charType.ToString(CultureInfo.InvariantCulture) : "n/a")}, " +
+            $"CurrentMood={(float.IsNaN(mood) ? "n/a" : mood.ToString("0.0", CultureInfo.InvariantCulture))}, " +
+            $"NpcOwnership={(hasNpcOwn ? npcOwn.ToString(CultureInfo.InvariantCulture) : "n/a")}, " +
+            $"OutsideOwnership={(hasOutsideOwn ? outsideOwn.ToString(CultureInfo.InvariantCulture) : "n/a")}, " +
+            $"PlayerOwnership={(hasPlayerOwn ? playerOwn.ToString(CultureInfo.InvariantCulture) : "n/a")}, " +
+            $"HouseOwnership={houseOwnStr}, WorkOwnership={workOwnStr}, " +
+            $"IsPlayerVillager={isPlayerVillager}, " +
+            $"HouseRef={(houseRef != null && houseRef.IsValid ? houseRef.GetName() : "none")}, " +
+            $"WorkPlaceRef={(workRef != null && workRef.IsValid ? workRef.GetName() : "none")}, " +
+            $"IsPregnantByte={(hasIsPregByte ? rawIsPregByte.ToString(CultureInfo.InvariantCulture) : "n/a")}, " +
+            $"TimeToBirthInt={(hasTimeToBirth ? rawTimeToBirth.ToString(CultureInfo.InvariantCulture) : "n/a")}, " +
+            $"IsPregnant={isPregnant}");
+    }
+
+    public static bool IsPregnantRoleName(string? role)
+        => !string.IsNullOrWhiteSpace(role)
+            && (role.Contains("Pregnant", StringComparison.OrdinalIgnoreCase)
+                || role.Contains("Беремен", StringComparison.OrdinalIgnoreCase));
+
+    private static bool ResolveIsPregnant(UObject npc, UObject? relComp, UObject? statsComp, string role)
+    {
+        if (IsPregnantRoleName(role))
+        {
+            return true;
+        }
+
+        // Confirmed in 2.7.0.5 live dump: BP_CharacterRelationsComponent_C.IsPregnant is BoolProperty (off 488, sz 1)
+        // and TimeToBirth is IntProperty (off 448, sz 4) with a non-zero default on non-pregnant women.
+        // Treat IsPregnant / bIsPregnant on relComp as authoritative and never infer pregnancy from TimeToBirth.
+        if (relComp != null && relComp.IsValid)
+        {
+            if (relComp.TryGetProperty<byte>("IsPregnant", out byte rp))
+            {
+                return rp != 0;
+            }
+
+            if (relComp.TryGetProperty<byte>("bIsPregnant", out byte rbp))
+            {
+                return rbp != 0;
+            }
+        }
+
+        string[] boolProps = ["bIsPregnant", "IsPregnant", "Pregnant"];
+        foreach (string prop in boolProps)
+        {
+            if ((npc.TryGetProperty<byte>(prop, out byte b) && b != 0)
+                || (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<byte>(prop, out byte sb) && sb != 0))
+            {
+                return true;
+            }
+        }
+
+        if ((npc.TryGetProperty<float>("Pregnancy", out float np) && np > 0f)
+            || (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<float>("Pregnancy", out float sp) && sp > 0f))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ResolveIsPlayerVillager(UObject npc, UObject? relComp, UObject? statsComp)
+    {
+        // 2.7.0.5: BP_BaseCharacter_C.Ownership (ByteProperty) matches BP_PlayerCharacter_C.Ownership,
+        // and BP_MasterBuilding_C.Ownership on HouseReference / WorkPlaceReference confirms village membership.
+        if (GameObjectResolver.TryGetPlayerOwnership(out byte playerOwn))
+        {
+            bool hasNpcOwn = npc.TryGetProperty<byte>("Ownership", out byte npcOwn);
+            if (hasNpcOwn && npcOwn == playerOwn)
+            {
+                return true;
+            }
+
+            var houseRef = npc.GetObjectProperty("HouseReference")
+                ?? (relComp != null && relComp.IsValid ? relComp.GetObjectProperty("HouseReference") : null);
+            if (GameObjectResolver.TryIsPlayerOwnedBuilding(houseRef) == true)
+            {
+                return true;
+            }
+
+            var workRef = npc.GetObjectProperty("WorkPlaceReference")
+                ?? npc.GetObjectProperty("WorkplaceReference")
+                ?? (relComp != null && relComp.IsValid ? relComp.GetObjectProperty("WorkPlaceReference") : null);
+            if (GameObjectResolver.TryIsPlayerOwnedBuilding(workRef) == true)
+            {
+                return true;
+            }
+
+            if (hasNpcOwn)
+            {
+                return false;
+            }
+        }
+
+        // Legacy 2.1.1.2 fallback (and unit tests).
+        foreach (string prop in PlayerVillagerBoolProps)
+        {
+            if ((npc.TryGetProperty<byte>(prop, out byte b) && b != 0)
+                || (relComp != null && relComp.IsValid && relComp.TryGetProperty<byte>(prop, out byte rb) && rb != 0)
+                || (statsComp != null && statsComp.IsValid && statsComp.TryGetProperty<byte>(prop, out byte sb) && sb != 0))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private string ResolveNpcVillageName(UObject npc, UObject? relComp, bool isPlayerVillager, GameVector3 location)
@@ -1127,6 +1376,8 @@ public sealed class NpcService : INpcService, IDisposable
         }
 
         _disposed = true;
+        _saveLoadedSub?.Dispose();
+        _saveLoadedSub = null;
         foreach (var h in _hooks)
         {
             h.Dispose();

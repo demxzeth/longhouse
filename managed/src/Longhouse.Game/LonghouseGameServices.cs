@@ -27,6 +27,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
     public IWorldSpeechBubbleService WorldSpeechBubble { get; }
     public IWorldEnvironmentService WorldEnvironment { get; }
     public ICrimeService Crime { get; }
+    public IGameChatService GameChat { get; }
 
     internal LonghouseGameServiceContainer(
         IPlayerService player,
@@ -43,6 +44,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
         IWorldSpeechBubbleService worldSpeechBubble,
         IWorldEnvironmentService worldEnvironment,
         ICrimeService crime,
+        IGameChatService gameChat,
         List<IDisposable> disposables)
     {
         Player = player;
@@ -59,6 +61,7 @@ public sealed class LonghouseGameServiceContainer : IDisposable
         WorldSpeechBubble = worldSpeechBubble;
         WorldEnvironment = worldEnvironment;
         Crime = crime;
+        GameChat = gameChat;
         _disposables = disposables;
     }
 
@@ -117,6 +120,7 @@ public static class LonghouseGameServices
         var village = new VillageService();
         var speechBubble = new WorldSpeechBubbleService();
         var crime = new CrimeService(eventBus, hooks, logger);
+        var gameChat = new GameChatService();
 
         services.Register<IPlayerService>(player);
         services.Register<IItemCatalogService>(itemCatalog);
@@ -132,6 +136,7 @@ public static class LonghouseGameServices
         services.Register<IWorldSpeechBubbleService>(speechBubble);
         services.Register<IWorldEnvironmentService>(worldEnv);
         services.Register<ICrimeService>(crime);
+        services.Register<IGameChatService>(gameChat);
 
         var disposables = new List<IDisposable>
         {
@@ -166,6 +171,7 @@ public static class LonghouseGameServices
             speechBubble,
             worldEnv,
             crime,
+            gameChat,
             disposables);
     }
 }

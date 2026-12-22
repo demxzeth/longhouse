@@ -15,7 +15,7 @@ static_assert(LH_ABI_VERSION == 0x00000100u, "Unexpected ABI version");
 static_assert(offsetof(LhHostApi, struct_size) == 0, "struct_size must be at offset 0");
 static_assert(offsetof(LhHostApi, abi_version) == 4, "abi_version must be at offset 4");
 static_assert(offsetof(LhHostApi, log) == 8, "log must be at offset 8 on Win64");
-static_assert(sizeof(LhHostApi) == 464, "LhHostApi must be 464 bytes on Win64");
+static_assert(sizeof(LhHostApi) == 528, "LhHostApi must be 528 bytes on Win64");
 
 LH_TEST(host_api_table_is_fully_populated) {
     const LhHostApi* api = longhouse::get_host_api();
@@ -80,6 +80,14 @@ LH_TEST(host_api_table_is_fully_populated) {
     LH_ASSERT_TRUE(api->set_text_input_capture != nullptr);
     LH_ASSERT_TRUE(api->fname_find_or_add != nullptr);
     LH_ASSERT_TRUE(api->export_class_metadata_ex != nullptr);
+    LH_ASSERT_TRUE(api->show_overlay_toast != nullptr);
+    LH_ASSERT_TRUE(api->set_overlay_banner != nullptr);
+    LH_ASSERT_TRUE(api->register_mod_button_setting != nullptr);
+    LH_ASSERT_TRUE(api->upsert_overlay_toast != nullptr);
+    LH_ASSERT_TRUE(api->dismiss_overlay_toast != nullptr);
+    LH_ASSERT_TRUE(api->show_overlay_modal != nullptr);
+    LH_ASSERT_TRUE(api->close_overlay_modal != nullptr);
+    LH_ASSERT_TRUE(api->set_mod_setting_category != nullptr);
 }
 
 LH_TEST(host_api_safely_rejects_invalid_and_dangling_uobject_pointers) {

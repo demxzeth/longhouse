@@ -54,6 +54,7 @@ public sealed unsafe class UFunctionHookRegistry
         public required UFunctionHookHandler Handler { get; init; }
         public ulong NativeHandle { get; set; }
         public GCHandle SelfHandle { get; set; }
+        public ILogger? Logger { get; init; }
     }
 
     private readonly ConcurrentDictionary<string, List<HookEntry>> _entriesByFunc = new(StringComparer.Ordinal);
@@ -82,7 +83,8 @@ public sealed unsafe class UFunctionHookRegistry
             FullFunctionName = fullFunctionName,
             Phase = phase,
             Priority = priority,
-            Handler = handler
+            Handler = handler,
+            Logger = _logger
         };
 
         if (NativeHostBridge.IsInitialized && phase == UFunctionHookPhase.Finalizer)
@@ -229,14 +231,24 @@ public sealed unsafe class UFunctionHookRegistry
             }
         }
 
-        if (entry.NativeHandle != 0 && NativeHostBridge.IsInitialized)
+        try
         {
-            NativeHostBridge.UnregisterUFunctionHook(entry.NativeHandle);
+            if (entry.NativeHandle != 0 && NativeHostBridge.IsInitialized)
+            {
+                var status = NativeHostBridge.UnregisterUFunctionHook(entry.NativeHandle);
+                if (status != LhStatus.Ok)
+                {
+                    _logger.Warn($"UnregisterUFunctionHook('{entry.FullFunctionName}', handle={entry.NativeHandle}) returned {status}.");
+                }
+            }
         }
-
-        if (entry.SelfHandle.IsAllocated)
+        finally
         {
-            entry.SelfHandle.Free();
+            // Free GCHandle only after native UnregisterUFunctionHook has returned.
+            if (entry.SelfHandle.IsAllocated)
+            {
+                entry.SelfHandle.Free();
+            }
         }
     }
 
@@ -260,8 +272,17 @@ public sealed unsafe class UFunctionHookRegistry
             entry.Handler(ctx);
             return ctx.SkipOriginal ? 1 : 0;
         }
-        catch
+        catch (Exception ex)
         {
+            try
+            {
+                entry.Logger?.Error($"Unhandled exception in UFunction hook '{entry.FullFunctionName}' (owner='{entry.OwnerId}'): {ex}");
+            }
+            catch
+            {
+                // Swallow logger failures to prevent unwinding into native C++.
+            }
+
             return 0;
         }
     }

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Longhouse.Interop;
 
@@ -26,6 +27,10 @@ public interface ITextInputService
     string CurrentText { get; }
     IDisposable BeginCapture(TextInputCaptureOptions options, ITextInputSessionHandler handler);
     void EndCapture(bool cancel = true);
+    string? GetClipboardText();
+    bool SetClipboardText(string text);
+    nint GetGameWindowHandle();
+    bool IsKeyDown(int virtualKey);
 }
 
 public sealed class TextInputService : ITextInputService
@@ -155,6 +160,226 @@ public sealed class TextInputService : ITextInputService
             handler.OnCancelled(text);
         }
     }
+
+    public string? GetClipboardText()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        const uint CfUnicodeText = 13;
+        bool opened = false;
+        try
+        {
+            if (!OpenClipboard(0))
+            {
+                return null;
+            }
+
+            opened = true;
+            nint handle = GetClipboardData(CfUnicodeText);
+            if (handle == 0)
+            {
+                return null;
+            }
+
+            nint ptr = GlobalLock(handle);
+            if (ptr == 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                return Marshal.PtrToStringUni(ptr);
+            }
+            finally
+            {
+                _ = GlobalUnlock(handle);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (opened)
+            {
+                _ = CloseClipboard();
+            }
+        }
+    }
+
+    public bool SetClipboardText(string text)
+    {
+        if (!OperatingSystem.IsWindows() || text == null)
+        {
+            return false;
+        }
+
+        const uint CfUnicodeText = 13;
+        const uint GmemMoveable = 0x0002;
+        bool opened = false;
+        nint hMem = 0;
+
+        try
+        {
+            if (!OpenClipboard(0))
+            {
+                return false;
+            }
+
+            opened = true;
+            if (!EmptyClipboard())
+            {
+                return false;
+            }
+
+            int byteCount = (text.Length + 1) * 2;
+            hMem = GlobalAlloc(GmemMoveable, (nuint)byteCount);
+            if (hMem == 0)
+            {
+                return false;
+            }
+
+            nint ptr = GlobalLock(hMem);
+            if (ptr == 0)
+            {
+                _ = GlobalFree(hMem);
+                return false;
+            }
+
+            try
+            {
+                Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
+                Marshal.WriteInt16(ptr, text.Length * 2, 0);
+            }
+            finally
+            {
+                _ = GlobalUnlock(hMem);
+            }
+
+            if (SetClipboardData(CfUnicodeText, hMem) == 0)
+            {
+                _ = GlobalFree(hMem);
+                return false;
+            }
+
+            // Clipboard owns hMem after SetClipboardData succeeds.
+            hMem = 0;
+            return true;
+        }
+        catch
+        {
+            if (hMem != 0)
+            {
+                _ = GlobalFree(hMem);
+            }
+
+            return false;
+        }
+        finally
+        {
+            if (opened)
+            {
+                _ = CloseClipboard();
+            }
+        }
+    }
+
+    public nint GetGameWindowHandle()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        try
+        {
+            nint hwnd = GetForegroundWindow();
+            if (hwnd != 0 && IsWindow(hwnd) && IsWindowVisible(hwnd))
+            {
+                _ = GetWindowThreadProcessId(hwnd, out uint pid);
+                if (pid == (uint)Environment.ProcessId)
+                {
+                    return hwnd;
+                }
+            }
+
+            return System.Diagnostics.Process.GetCurrentProcess().MainWindowHandle;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    public bool IsKeyDown(int virtualKey)
+    {
+        if (!OperatingSystem.IsWindows() || virtualKey <= 0 || virtualKey > 0xFF)
+        {
+            return false;
+        }
+
+        try
+        {
+            return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(nint hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenClipboard(nint hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint SetClipboardData(uint uFormat, nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalFree(nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalLock(nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(nint hMem);
 
     private void EndCaptureIfSession(long sessionId, bool cancel)
     {

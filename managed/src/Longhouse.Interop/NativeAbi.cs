@@ -147,4 +147,18 @@ public unsafe struct LhHostApi
     public delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, uint, byte*, nint, void>, nint, int> SetTextInputCapture;
     public delegate* unmanaged[Cdecl]<byte*, int, ulong> FNameFindOrAdd;
     public delegate* unmanaged[Cdecl]<nint, int, byte*, int, int> ExportClassMetadataEx;
+
+    // Overlay Notifications (Toast & Banner)
+    public delegate* unmanaged[Cdecl]<byte*, int, float, void> ShowOverlayToast;
+    public delegate* unmanaged[Cdecl]<byte*, int, void> SetOverlayBanner;
+
+    // MCM Button Settings
+    public delegate* unmanaged[Cdecl]<byte*, byte*, byte*, byte*, byte*, delegate* unmanaged[Cdecl]<nint, void>, nint, int> RegisterModButtonSetting;
+
+    // Keyed Toasts, Modal Wizard & MCM Categories
+    public delegate* unmanaged[Cdecl]<byte*, byte*, int, float, void> UpsertOverlayToast;
+    public delegate* unmanaged[Cdecl]<byte*, void> DismissOverlayToast;
+    public delegate* unmanaged[Cdecl]<byte*, byte*, byte*, byte*, byte*, delegate* unmanaged[Cdecl]<int, nint, void>, nint, int> ShowOverlayModal;
+    public delegate* unmanaged[Cdecl]<void> CloseOverlayModal;
+    public delegate* unmanaged[Cdecl]<byte*, byte*, byte*, int> SetModSettingCategory;
 }

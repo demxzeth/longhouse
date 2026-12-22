@@ -16,7 +16,12 @@ public static unsafe class NativeHostBridge
     private static readonly ConcurrentDictionary<(string ModId, string Key), Action<float>> _floatSettingCallbacks = new();
     private static readonly ConcurrentDictionary<(string ModId, string Key), Action<string>> _stringSettingCallbacks = new();
     private static readonly ConcurrentDictionary<(string ModId, string Key), Action<int, string>> _dropdownSettingCallbacks = new();
+    private static readonly ConcurrentDictionary<(string ModId, string Key), nint> _buttonSettingTokens = new();
+    private static readonly ConcurrentDictionary<nint, Action> _buttonSettingCallbacks = new();
+    private static readonly ConcurrentDictionary<nint, Action<bool>> _modalClosedCallbacks = new();
     private static readonly ConcurrentDictionary<nint, Action> _gameThreadTasks = new();
+    private static long _nextButtonToken;
+    private static long _nextModalToken;
     private static long _nextTaskToken;
     private static Action<float>? _tickCallback;
     private static Action<int, int>? _keyCallback;
@@ -55,6 +60,9 @@ public static unsafe class NativeHostBridge
         _floatSettingCallbacks.Clear();
         _stringSettingCallbacks.Clear();
         _dropdownSettingCallbacks.Clear();
+        _buttonSettingTokens.Clear();
+        _buttonSettingCallbacks.Clear();
+        _modalClosedCallbacks.Clear();
         _gameThreadTasks.Clear();
         _tickCallback = null;
         _keyCallback = null;
@@ -306,6 +314,187 @@ public static unsafe class NativeHostBridge
         }
 
         WithUtf8(statusText, pStatus => _hostApi.SetOverlayStatus(pStatus));
+    }
+
+    public static void ShowOverlayToast(string text, int severity = 0, float durationSeconds = 8f)
+    {
+        if (!_initialized || _hostApi.ShowOverlayToast == null || string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        float clampedDuration = float.IsFinite(durationSeconds) && durationSeconds > 0f ? durationSeconds : 8f;
+        WithUtf8(text, pText => _hostApi.ShowOverlayToast(pText, severity, clampedDuration));
+    }
+
+    public static void SetOverlayBanner(string text, bool visible)
+    {
+        if (!_initialized || _hostApi.SetOverlayBanner == null)
+        {
+            return;
+        }
+
+        WithUtf8(text ?? string.Empty, pText => _hostApi.SetOverlayBanner(pText, visible ? 1 : 0));
+    }
+
+    public static void UpsertOverlayToast(string key, string text, int severity = 0, float durationSeconds = 8f)
+    {
+        if (!_initialized || string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        float clampedDuration = float.IsFinite(durationSeconds) && durationSeconds > 0f ? durationSeconds : 8f;
+        if (_hostApi.UpsertOverlayToast == null)
+        {
+            ShowOverlayToast(text, severity, clampedDuration);
+            return;
+        }
+
+        WithUtf8(key ?? string.Empty, pKey =>
+            WithUtf8(text, pText => _hostApi.UpsertOverlayToast(pKey, pText, severity, clampedDuration)));
+    }
+
+    public static void DismissOverlayToast(string key)
+    {
+        if (!_initialized || _hostApi.DismissOverlayToast == null || string.IsNullOrEmpty(key))
+        {
+            return;
+        }
+
+        WithUtf8(key, pKey => _hostApi.DismissOverlayToast(pKey));
+    }
+
+    public static LhStatus ShowOverlayModal(
+        string id,
+        string title,
+        IReadOnlyList<string> pages,
+        string primaryBtnLabel,
+        string closeBtnLabel,
+        Action<bool>? onClosed = null)
+    {
+        if (!_initialized || _hostApi.ShowOverlayModal == null || pages == null || pages.Count == 0)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        string joinedPages = string.Join("\x1E", pages);
+        nint token = 0;
+        delegate* unmanaged[Cdecl]<int, nint, void> cb = null;
+        if (onClosed != null)
+        {
+            token = (nint)Interlocked.Increment(ref _nextModalToken);
+            _modalClosedCallbacks[token] = onClosed;
+            cb = &OnNativeModalClosed;
+        }
+
+        int status = 0;
+        WithUtf8(id ?? string.Empty, pId =>
+            WithUtf8(title ?? string.Empty, pTitle =>
+                WithUtf8(joinedPages, pPages =>
+                    WithUtf8(primaryBtnLabel ?? string.Empty, pPrimary =>
+                        WithUtf8(closeBtnLabel ?? string.Empty, pClose =>
+                            status = _hostApi.ShowOverlayModal(pId, pTitle, pPages, pPrimary, pClose, cb, token))))));
+
+        if (status != (int)LhStatus.Ok && token != 0)
+        {
+            _modalClosedCallbacks.TryRemove(token, out _);
+        }
+
+        return (LhStatus)status;
+    }
+
+    public static void CloseOverlayModal()
+    {
+        if (!_initialized || _hostApi.CloseOverlayModal == null)
+        {
+            return;
+        }
+
+        _hostApi.CloseOverlayModal();
+    }
+
+    public static LhStatus SetModSettingCategory(string modId, string key, string category)
+    {
+        if (!_initialized || _hostApi.SetModSettingCategory == null
+            || string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(key))
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        WithUtf8(modId, pMod =>
+            WithUtf8(key, pKey =>
+                WithUtf8(category ?? string.Empty, pCat =>
+                    status = _hostApi.SetModSettingCategory(pMod, pKey, pCat))));
+        return (LhStatus)status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeModalClosed(int completedTour, nint userData)
+    {
+        if (_modalClosedCallbacks.TryRemove(userData, out var cb))
+        {
+            try
+            {
+                cb(completedTour != 0);
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++.
+            }
+        }
+    }
+
+    public static LhStatus RegisterModButtonSetting(
+        string modId,
+        string key,
+        string label,
+        string? category,
+        string? tooltip,
+        Action onClicked)
+    {
+        ArgumentNullException.ThrowIfNull(onClicked);
+
+        nint token = (nint)Interlocked.Increment(ref _nextButtonToken);
+        if (_buttonSettingTokens.TryGetValue((modId, key), out nint oldToken))
+        {
+            _buttonSettingCallbacks.TryRemove(oldToken, out _);
+        }
+
+        _buttonSettingTokens[(modId, key)] = token;
+        _buttonSettingCallbacks[token] = onClicked;
+
+        if (!_initialized || _hostApi.RegisterModButtonSetting == null)
+        {
+            return LhStatus.NotInitialized;
+        }
+
+        int status = 0;
+        delegate* unmanaged[Cdecl]<nint, void> cb = &OnNativeButtonClicked;
+        WithUtf8(modId, pMod =>
+            WithUtf8(key, pKey =>
+                WithUtf8(label, pLabel =>
+                    WithUtf8(category ?? string.Empty, pCat =>
+                        WithUtf8(tooltip ?? string.Empty, pTip =>
+                            status = _hostApi.RegisterModButtonSetting(pMod, pKey, pLabel, pCat, pTip, cb, token))))));
+        return (LhStatus)status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void OnNativeButtonClicked(nint userData)
+    {
+        if (_buttonSettingCallbacks.TryGetValue(userData, out var cb))
+        {
+            try
+            {
+                cb();
+            }
+            catch
+            {
+                // Prevent managed exceptions from unwinding into native C++.
+            }
+        }
     }
 
     public static LhStatus RegisterModBoolSetting(

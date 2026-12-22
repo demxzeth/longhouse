@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace longhouse {
@@ -83,6 +84,28 @@ struct DropdownChoiceButton {
     int32_t option_index = -1; // -1 = Cancel
 };
 
+struct ModButtonSetting {
+    std::string mod_id;
+    std::string key;
+    std::string label;
+    std::string category;
+    std::string tooltip;
+    LhModButtonCallback callback = nullptr;
+    void* user_data = nullptr;
+};
+
+struct ModButtonBinding {
+    UObject* button = nullptr;
+    LhModButtonCallback callback = nullptr;
+    void* user_data = nullptr;
+};
+
+struct CategoryHeaderBinding {
+    UObject* button = nullptr;
+    std::string mod_id;
+    std::string category;
+};
+
 std::atomic<UObject*> g_injected_menu{nullptr};
 std::atomic<UObject*> g_mods_button{nullptr};
 std::atomic<UObject*> g_pause_menu{nullptr};
@@ -115,6 +138,10 @@ std::vector<FloatOptionBinding> g_float_bindings;
 std::vector<DropdownOptionBinding> g_dropdown_bindings;
 std::vector<StringOptionBinding> g_string_bindings;
 std::vector<DropdownChoiceButton> g_dropdown_choice_buttons;
+std::vector<ModButtonSetting> g_registered_button_settings;
+std::vector<ModButtonBinding> g_button_bindings;
+std::vector<CategoryHeaderBinding> g_category_header_bindings;
+std::unordered_map<std::string, bool> g_category_expanded;
 std::vector<uint64_t> g_dynamic_hook_handles;
 bool g_option_hooks_registered = false;
 
@@ -303,6 +330,37 @@ bool convert_and_set_ftext(
                     return true;
                 }
             }
+        }
+
+        // UI_AdvancedTextBlock_C wraps a TextBlock named TextToAnimate and exposes ChangeText(FText).
+        bool updated = false;
+        if (UFunction* fn_change_text = ue.find_function(text_block->ClassPrivate, "ChangeText")) {
+            if (FProperty* prop_in = find_param_or_first(fn_change_text, {"NewText", "Text", "InText", "inText"})) {
+                if (prop_in->ElementSize == static_cast<int32_t>(ftext_sz) && fn_change_text->ParmsSize > 0) {
+                    std::vector<uint8_t> ch_params(fn_change_text->ParmsSize, 0);
+                    std::memcpy(ch_params.data() + prop_in->Offset_Internal, ftext_ptr, ftext_sz);
+                    ue.invoke_process_event(text_block, fn_change_text, ch_params.data());
+                    updated = true;
+                }
+            }
+        }
+
+        UObject* inner_tb = nullptr;
+        if (read_prop(text_block, text_block->ClassPrivate, "TextToAnimate", inner_tb) && inner_tb && inner_tb->ClassPrivate) {
+            if (UFunction* fn_set_inner = ue.find_function(inner_tb->ClassPrivate, "SetText")) {
+                if (FProperty* prop_in_text = find_param_or_first(fn_set_inner, {"InText", "inText"})) {
+                    if (prop_in_text->ElementSize == static_cast<int32_t>(ftext_sz) && fn_set_inner->ParmsSize > 0) {
+                        std::vector<uint8_t> set_params(fn_set_inner->ParmsSize, 0);
+                        std::memcpy(set_params.data() + prop_in_text->Offset_Internal, ftext_ptr, ftext_sz);
+                        ue.invoke_process_event(inner_tb, fn_set_inner, set_params.data());
+                        updated = true;
+                    }
+                }
+            }
+        }
+
+        if (updated) {
+            return true;
         }
     }
     return false;
@@ -755,6 +813,8 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
         g_dropdown_bindings.clear();
         g_string_bindings.clear();
         g_dropdown_choice_buttons.clear();
+        g_button_bindings.clear();
+        g_category_header_bindings.clear();
         g_selected_mod_id = mod_id;
     }
     g_edit_active.store(false, std::memory_order_release);
@@ -791,7 +851,16 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
     }
 
     const auto settings = OverlayManager::instance().settings_for_mod(mod_id);
-    if (settings.empty()) {
+    std::vector<ModButtonSetting> mod_buttons;
+    {
+        std::lock_guard<std::mutex> lock(g_bindings_mutex);
+        for (const auto& b : g_registered_button_settings) {
+            if (b.mod_id == mod_id) {
+                mod_buttons.push_back(b);
+            }
+        }
+    }
+    if (settings.empty() && mod_buttons.empty()) {
         create_vanilla_menu_button(
             main_menu,
             g_mods_screen.load(std::memory_order_acquire),
@@ -803,10 +872,10 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
         return;
     }
 
-    for (const auto& s : settings) {
+    auto render_setting_item = [&](const ModSettingEntry& s) {
         if (s.kind == ModSettingKind::Bool && cb_cls) {
             UObject* opt = create_widget_instance(main_menu, cb_cls);
-            if (!opt) continue;
+            if (!opt) return;
             add_child_to_panel(scroll_box, opt);
 
             UObject* tl_obj = nullptr;
@@ -824,7 +893,7 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
             g_bool_bindings.push_back(BoolOptionBinding{opt, cb_obj, s.mod_id, s.key});
         } else if (s.kind == ModSettingKind::Float && sl_cls) {
             UObject* opt = create_widget_instance(main_menu, sl_cls);
-            if (!opt) continue;
+            if (!opt) return;
             add_child_to_panel(scroll_box, opt);
 
             UObject* tl_obj = nullptr;
@@ -856,15 +925,19 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
             g_float_bindings.push_back(FloatOptionBinding{opt, sl_obj, txt_val, s.mod_id, s.key});
         } else if (s.kind == ModSettingKind::Dropdown && opt_cls) {
             UObject* opt = create_widget_instance(main_menu, opt_cls);
-            if (!opt) continue;
+            if (!opt) return;
             add_child_to_panel(scroll_box, opt);
 
             UObject* tl_obj = nullptr;
             UObject* tr_obj = nullptr;
             UObject* l_btn = nullptr;
             UObject* r_btn = nullptr;
-            read_prop(opt, opt_cls, "TextLeftObject", tl_obj);
-            read_prop(opt, opt_cls, "TextRightObject", tr_obj);
+            if (!read_prop(opt, opt_cls, "UI_AdvancedTextBlock_Left", tl_obj)) {
+                read_prop(opt, opt_cls, "TextLeftObject", tl_obj);
+            }
+            if (!read_prop(opt, opt_cls, "UI_AdvancedTextBlock_Right", tr_obj)) {
+                read_prop(opt, opt_cls, "TextRightObject", tr_obj);
+            }
             read_prop(opt, opt_cls, "ButtonLeft", l_btn);
             read_prop(opt, opt_cls, "ButtonRight", r_btn);
 
@@ -881,16 +954,30 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
             });
         } else if (s.kind == ModSettingKind::String && opt_cls) {
             UObject* opt = create_widget_instance(main_menu, opt_cls);
-            if (!opt) continue;
+            if (!opt) return;
             add_child_to_panel(scroll_box, opt);
 
             UObject* tl_obj = nullptr;
             UObject* tr_obj = nullptr;
-            read_prop(opt, opt_cls, "TextLeftObject", tl_obj);
-            read_prop(opt, opt_cls, "TextRightObject", tr_obj);
+            if (!read_prop(opt, opt_cls, "UI_AdvancedTextBlock_Left", tl_obj)) {
+                read_prop(opt, opt_cls, "TextLeftObject", tl_obj);
+            }
+            if (!read_prop(opt, opt_cls, "UI_AdvancedTextBlock_Right", tr_obj)) {
+                read_prop(opt, opt_cls, "TextRightObject", tr_obj);
+            }
 
             convert_and_set_ftext(opt, opt_cls, "TextLeft", tl_obj, utf8_to_wide(s.label));
-            const std::string display = s.is_password ? (s.string_value.empty() ? "<empty>" : "********") : s.string_value;
+            auto truncate_utf8_display = [](const std::string& val, size_t max_chars = 26) -> std::string {
+                std::wstring w = utf8_to_wide(val);
+                if (w.size() <= max_chars) {
+                    return val;
+                }
+                w.resize(max_chars > 3 ? (max_chars - 3) : max_chars);
+                return wide_to_utf8(w) + "...";
+            };
+            const std::string display = s.is_password
+                ? (s.string_value.empty() ? "<empty>" : "********")
+                : truncate_utf8_display(s.string_value, 26);
             convert_and_set_ftext(opt, opt_cls, "TextRight", tr_obj, utf8_to_wide(display));
             set_widget_visibility(opt, 0);
 
@@ -898,6 +985,115 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
             g_string_bindings.push_back(StringOptionBinding{
                 opt, tr_obj, s.mod_id, s.key, s.string_value, s.is_password
             });
+        }
+    };
+
+    // Determine if this mod uses categories at all
+    bool has_any_category = false;
+    for (const auto& s : settings) {
+        if (!s.category.empty()) { has_any_category = true; break; }
+    }
+    if (!has_any_category) {
+        for (const auto& b : mod_buttons) {
+            if (!b.category.empty()) { has_any_category = true; break; }
+        }
+    }
+
+    UObject* screen_obj = g_mods_screen.load(std::memory_order_acquire);
+    int32_t btn_idx = 0;
+
+    if (!has_any_category) {
+        for (const auto& s : settings) {
+            render_setting_item(s);
+        }
+        btn_idx = static_cast<int32_t>(settings.size());
+        for (const auto& b : mod_buttons) {
+            UObject* btn = create_vanilla_menu_button(
+                main_menu,
+                screen_obj,
+                scroll_box,
+                utf8_to_wide(b.label),
+                active_tmpl,
+                btn_idx++,
+                true);
+            if (btn) {
+                std::lock_guard<std::mutex> lock(g_bindings_mutex);
+                g_button_bindings.push_back(ModButtonBinding{btn, b.callback, b.user_data});
+            }
+        }
+    } else {
+        // Group settings and buttons by category in order of first appearance.
+        std::vector<std::string> category_order;
+        auto ensure_cat = [&](const std::string& cat) {
+            const std::string key = cat.empty() ? std::string("\x01") : cat;
+            if (std::find(category_order.begin(), category_order.end(), key) == category_order.end()) {
+                category_order.push_back(key);
+            }
+        };
+        for (const auto& s : settings) ensure_cat(s.category);
+        for (const auto& b : mod_buttons) ensure_cat(b.category);
+
+        bool first_named = true;
+        for (const auto& cat_key : category_order) {
+            const bool is_unnamed = (cat_key == "\x01");
+            const std::string cat_label = is_unnamed ? std::string() : cat_key;
+            bool expanded = true;
+
+            if (!is_unnamed) {
+                const std::string state_key = mod_id + ":" + cat_label;
+                {
+                    std::lock_guard<std::mutex> lock(g_bindings_mutex);
+                    auto it = g_category_expanded.find(state_key);
+                    if (it == g_category_expanded.end()) {
+                        expanded = first_named;
+                        g_category_expanded[state_key] = expanded;
+                    } else {
+                        expanded = it->second;
+                    }
+                }
+                first_named = false;
+
+                const std::wstring header_w = (expanded ? L"\u25BC  " : L"\u25B6  ") + utf8_to_wide(cat_label);
+                UObject* hdr_btn = create_vanilla_menu_button(
+                    main_menu,
+                    screen_obj,
+                    scroll_box,
+                    header_w,
+                    active_tmpl,
+                    btn_idx++,
+                    true);
+                if (hdr_btn) {
+                    std::lock_guard<std::mutex> lock(g_bindings_mutex);
+                    g_category_header_bindings.push_back(CategoryHeaderBinding{hdr_btn, mod_id, cat_label});
+                }
+            }
+
+            if (!expanded) {
+                continue;
+            }
+
+            for (const auto& s : settings) {
+                const bool match = is_unnamed ? s.category.empty() : (s.category == cat_label);
+                if (match) {
+                    render_setting_item(s);
+                }
+            }
+            for (const auto& b : mod_buttons) {
+                const bool match = is_unnamed ? b.category.empty() : (b.category == cat_label);
+                if (!match) continue;
+                UObject* btn = create_vanilla_menu_button(
+                    main_menu,
+                    screen_obj,
+                    scroll_box,
+                    utf8_to_wide(b.label),
+                    active_tmpl,
+                    btn_idx++,
+                    true);
+                if (btn) {
+                    std::lock_guard<std::mutex> lock(g_bindings_mutex);
+                    g_button_bindings.push_back(ModButtonBinding{btn, b.callback, b.user_data});
+                }
+            }
         }
     }
 }
@@ -925,7 +1121,7 @@ void set_pause_menu_foreground_visibility(UObject* pause_menu, uint8_t vis) {
     }
 }
 
-void close_mods_screen() {
+void close_mods_screen(bool restore_host_visibility = true) {
     g_close_requested.store(false, std::memory_order_release);
     g_edit_active.store(false, std::memory_order_release);
     UObject* screen = g_mods_screen.exchange(nullptr, std::memory_order_acq_rel);
@@ -940,21 +1136,29 @@ void close_mods_screen() {
         g_dropdown_bindings.clear();
         g_string_bindings.clear();
         g_dropdown_choice_buttons.clear();
+        g_button_bindings.clear();
+        g_category_header_bindings.clear();
         g_game_panel = nullptr;
         g_game_settings_panel = nullptr;
     }
 
     if (screen && screen->ClassPrivate) {
+        set_widget_visibility(screen, 1); // Collapsed immediately
         auto& ue = UE5Context::instance();
         if (UFunction* fn_rem = ue.find_function(screen->ClassPrivate, "RemoveFromParent")) {
             std::vector<uint8_t> p(fn_rem->ParmsSize, 0);
             ue.invoke_process_event(screen, fn_rem, p.empty() ? nullptr : p.data());
+        } else if (UFunction* fn_rem_vp = ue.find_function(screen->ClassPrivate, "RemoveFromViewport")) {
+            std::vector<uint8_t> p(fn_rem_vp->ParmsSize, 0);
+            ue.invoke_process_event(screen, fn_rem_vp, p.empty() ? nullptr : p.data());
         }
         Logger::instance().info("UMG", "Closed UI_OptionsVerticalMenu_C Mods screen.");
     }
 
-    if (UObject* host = g_active_host_menu.exchange(nullptr, std::memory_order_acq_rel)) {
-        if (g_active_host_is_pause.exchange(false, std::memory_order_acq_rel)) {
+    UObject* host = g_active_host_menu.exchange(nullptr, std::memory_order_acq_rel);
+    const bool was_pause = g_active_host_is_pause.exchange(false, std::memory_order_acq_rel);
+    if (restore_host_visibility && host) {
+        if (was_pause) {
             set_pause_menu_foreground_visibility(host, 0);
         } else {
             set_main_menu_foreground_visibility(host, 0);
@@ -1116,6 +1320,8 @@ void clear_cross_level_menu_state() {
         g_dropdown_bindings.clear();
         g_string_bindings.clear();
         g_dropdown_choice_buttons.clear();
+        g_button_bindings.clear();
+        g_category_header_bindings.clear();
         g_game_panel = nullptr;
         g_game_settings_panel = nullptr;
     }
@@ -1173,7 +1379,18 @@ void inject_mods_button(UObject* main_menu_obj) {
     UeAnchors final_anchors{{0.0f, 1.0f}, {0.0f, 1.0f}};
     UeVector2D final_align{0.0f, 1.0f};
     UeVector2D final_pos{325.0f, -144.0f};
-    UeVector2D final_size{560.0f, 48.0f};
+    UeVector2D final_size{840.0f, 48.0f};
+
+    // Match width of the vanilla main menu column if available.
+    UObject* main_vbox = nullptr;
+    UObject* main_slot = nullptr;
+    if (read_prop(main_menu_obj, menu_cls, "Main", main_vbox) && main_vbox && main_vbox->ClassPrivate &&
+        read_prop(main_vbox, main_vbox->ClassPrivate, "Slot", main_slot) && main_slot) {
+        UeVector2D main_sz{};
+        if (invoke_getter(main_slot, "GetSize", main_sz) && main_sz.X > 400.0f) {
+            final_size.X = main_sz.X;
+        }
+    }
 
     if (box_parent && box_parent->ClassPrivate && box_slot &&
         ue.find_function(box_parent->ClassPrivate, "AddChildToCanvas") != nullptr) {
@@ -1326,6 +1543,29 @@ int32_t on_construct_postfix(void* uobject, void* /*ufunction*/, void* /*params*
     return 0;
 }
 
+int32_t on_destruct_postfix(void* uobject, void* /*ufunction*/, void* /*params*/, void* /*user_data*/) {
+    auto* obj = static_cast<UObject*>(uobject);
+    if (!obj) return 0;
+
+    if (obj == g_pause_menu.load(std::memory_order_acquire) ||
+        obj == g_injected_menu.load(std::memory_order_acquire) ||
+        obj == g_active_host_menu.load(std::memory_order_acquire)) {
+        if (g_mods_screen.load(std::memory_order_acquire)) {
+            Logger::instance().info("UMG", "Host menu destructed while Mods screen open; closing MCM.");
+            close_mods_screen(false);
+        }
+        if (obj == g_pause_menu.load(std::memory_order_acquire)) {
+            g_pause_menu.store(nullptr, std::memory_order_release);
+            g_pause_mods_button.store(nullptr, std::memory_order_release);
+        }
+        if (obj == g_injected_menu.load(std::memory_order_acquire)) {
+            g_injected_menu.store(nullptr, std::memory_order_release);
+            g_mods_button.store(nullptr, std::memory_order_release);
+        }
+    }
+    return 0;
+}
+
 int32_t on_button_clicked_postfix(void* uobject, void* /*ufunction*/, void* /*params*/, void* /*user_data*/) {
     if (!uobject) return 0;
 
@@ -1368,17 +1608,42 @@ int32_t on_button_clicked_postfix(void* uobject, void* /*ufunction*/, void* /*pa
     UObject* game_panel = nullptr;
     DropdownChoiceButton dd_choice;
     bool is_dd_choice = false;
+    LhModButtonCallback button_cb = nullptr;
+    void* button_ud = nullptr;
+    bool is_mod_button = false;
+    bool is_cat_header = false;
+    CategoryHeaderBinding cat_hdr_copy;
     {
         std::lock_guard<std::mutex> lock(g_bindings_mutex);
-        for (const auto& dc : g_dropdown_choice_buttons) {
-            if (dc.button == uobject) {
-                dd_choice = dc;
-                is_dd_choice = true;
+        for (const auto& ch : g_category_header_bindings) {
+            if (ch.button == uobject) {
+                cat_hdr_copy = ch;
+                is_cat_header = true;
                 scroll_box = g_game_settings_panel;
                 break;
             }
         }
-        if (!is_dd_choice) {
+        if (!is_cat_header) {
+            for (const auto& bb : g_button_bindings) {
+                if (bb.button == uobject) {
+                    button_cb = bb.callback;
+                    button_ud = bb.user_data;
+                    is_mod_button = true;
+                    break;
+                }
+            }
+        }
+        if (!is_cat_header && !is_mod_button) {
+            for (const auto& dc : g_dropdown_choice_buttons) {
+                if (dc.button == uobject) {
+                    dd_choice = dc;
+                    is_dd_choice = true;
+                    scroll_box = g_game_settings_panel;
+                    break;
+                }
+            }
+        }
+        if (!is_cat_header && !is_mod_button && !is_dd_choice) {
             for (const auto& tab : g_mod_tab_buttons) {
                 if (tab.button == uobject) {
                     clicked_mod_id = tab.mod_id;
@@ -1388,6 +1653,23 @@ int32_t on_button_clicked_postfix(void* uobject, void* /*ufunction*/, void* /*pa
                 }
             }
         }
+    }
+    if (is_cat_header && scroll_box) {
+        const std::string state_key = cat_hdr_copy.mod_id + ":" + cat_hdr_copy.category;
+        {
+            std::lock_guard<std::mutex> lock(g_bindings_mutex);
+            g_category_expanded[state_key] = !g_category_expanded[state_key];
+        }
+        if (UObject* host = g_active_host_menu.load(std::memory_order_acquire)) {
+            populate_settings_panel(host, scroll_box, cat_hdr_copy.mod_id);
+        }
+        return 0;
+    }
+    if (is_mod_button) {
+        if (button_cb) {
+            button_cb(button_ud);
+        }
+        return 0;
     }
     if (is_dd_choice && scroll_box) {
         if (dd_choice.option_index >= 0) {
@@ -1448,6 +1730,40 @@ UmgMenuManager::~UmgMenuManager() {
     shutdown();
 }
 
+LhStatus UmgMenuManager::register_button_setting(
+    std::string_view mod_id,
+    std::string_view key,
+    std::string_view label,
+    std::string_view category,
+    std::string_view tooltip,
+    LhModButtonCallback callback,
+    void* user_data) {
+    if (mod_id.empty() || key.empty() || label.empty() || !callback) {
+        return LH_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(g_bindings_mutex);
+    for (auto& b : g_registered_button_settings) {
+        if (b.mod_id == mod_id && b.key == key) {
+            b.label = std::string(label);
+            b.category = std::string(category);
+            b.tooltip = std::string(tooltip);
+            b.callback = callback;
+            b.user_data = user_data;
+            return LH_OK;
+        }
+    }
+    g_registered_button_settings.push_back(ModButtonSetting{
+        std::string(mod_id),
+        std::string(key),
+        std::string(label),
+        std::string(category),
+        std::string(tooltip),
+        callback,
+        user_data
+    });
+    return LH_OK;
+}
+
 bool UmgMenuManager::initialize() {
     auto& hooks = HookManager::instance();
     const LhStatus s1 = hooks.register_ufunction_hook(
@@ -1457,6 +1773,14 @@ bool UmgMenuManager::initialize() {
         &on_construct_postfix,
         nullptr,
         &construct_hook_handle_);
+
+    hooks.register_ufunction_hook(
+        "Destruct",
+        LH_HOOK_POSTFIX,
+        0,
+        &on_destruct_postfix,
+        nullptr,
+        &destruct_hook_handle_);
 
     const LhStatus s2 = hooks.register_ufunction_hook(
         "BndEvt__UI_MenuButton_Button_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature",
@@ -1494,6 +1818,10 @@ void UmgMenuManager::shutdown() {
     if (construct_hook_handle_) {
         hooks.unregister_ufunction_hook(construct_hook_handle_);
         construct_hook_handle_ = 0;
+    }
+    if (destruct_hook_handle_) {
+        hooks.unregister_ufunction_hook(destruct_hook_handle_);
+        destruct_hook_handle_ = 0;
     }
     if (click_hook_handle_) {
         hooks.unregister_ufunction_hook(click_hook_handle_);

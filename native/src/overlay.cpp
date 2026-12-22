@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace longhouse {
@@ -44,6 +45,8 @@ constexpr Color4 kColBg       = {0x1E / 255.0f, 0x1A / 255.0f, 0x16 / 255.0f, 0.
 constexpr Color4 kColBgHover  = {0x2E / 255.0f, 0x28 / 255.0f, 0x21 / 255.0f, 0.96f};
 constexpr Color4 kColPanelBg  = {0x16 / 255.0f, 0x13 / 255.0f, 0x10 / 255.0f, 0.94f};
 constexpr Color4 kColGold     = {0xC8 / 255.0f, 0xA2 / 255.0f, 0x5A / 255.0f, 1.00f};
+constexpr Color4 kColWarn     = {0xE5 / 255.0f, 0x9A / 255.0f, 0x24 / 255.0f, 1.00f};
+constexpr Color4 kColError    = {0xD9 / 255.0f, 0x4A / 255.0f, 0x4A / 255.0f, 1.00f};
 constexpr Color4 kColText     = {0xF5 / 255.0f, 0xEC / 255.0f, 0xD7 / 255.0f, 1.00f};
 constexpr Color4 kColMuted    = {0xB8 / 255.0f, 0xAD / 255.0f, 0x98 / 255.0f, 1.00f};
 constexpr Color4 kColDivider  = {0xC8 / 255.0f, 0xA2 / 255.0f, 0x5A / 255.0f, 0.35f};
@@ -199,7 +202,238 @@ float4 PSMain(PS_IN input) : SV_TARGET {
 }
 )";
 
-// Font atlas: 16x6 grid of 8x8 glyphs = 128x48
+// GDI Unicode font atlas (ASCII + Cyrillic + punctuation)
+constexpr UINT kGdiAtlasW = 1024;
+constexpr UINT kGdiAtlasH = 512;
+constexpr int kGdiFontHeightPx = 20;
+
+struct GlyphInfo {
+    float u1 = 0.0f;
+    float v1 = 0.0f;
+    float u2 = 0.0f;
+    float v2 = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    float advance = 0.0f;
+};
+
+std::unordered_map<uint32_t, GlyphInfo> g_glyphs;
+float g_font_line_height = 20.0f;
+
+uint32_t next_utf8_codepoint(const char*& p, const char* end) {
+    if (p >= end) {
+        return 0;
+    }
+    const uint8_t b0 = static_cast<uint8_t>(*p++);
+    if (b0 < 0x80u) {
+        return b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && p < end) {
+        const uint8_t b1 = static_cast<uint8_t>(*p++);
+        return ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
+    }
+    if ((b0 & 0xF0u) == 0xE0u && (end - p) >= 2) {
+        const uint8_t b1 = static_cast<uint8_t>(*p++);
+        const uint8_t b2 = static_cast<uint8_t>(*p++);
+        return ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                static_cast<uint32_t>(b2 & 0x3Fu));
+    }
+    if ((b0 & 0xF8u) == 0xF0u && (end - p) >= 3) {
+        const uint8_t b1 = static_cast<uint8_t>(*p++);
+        const uint8_t b2 = static_cast<uint8_t>(*p++);
+        const uint8_t b3 = static_cast<uint8_t>(*p++);
+        return ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                static_cast<uint32_t>(b3 & 0x3Fu));
+    }
+    return '?';
+}
+
+bool build_gdi_font_atlas(std::vector<uint8_t>& out_atlas) {
+    out_atlas.assign(static_cast<size_t>(kGdiAtlasW) * kGdiAtlasH, 0);
+    g_glyphs.clear();
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(kGdiAtlasW);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(kGdiAtlasH); // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (!hdc) {
+        return false;
+    }
+    HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hbmp || !bits) {
+        if (hbmp) DeleteObject(hbmp);
+        DeleteDC(hdc);
+        return false;
+    }
+
+    HGDIOBJ old_bmp = SelectObject(hdc, hbmp);
+    HFONT hfont = CreateFontW(
+        -kGdiFontHeightPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    if (!hfont) {
+        SelectObject(hdc, old_bmp);
+        DeleteObject(hbmp);
+        DeleteDC(hdc);
+        return false;
+    }
+    HGDIOBJ old_font = SelectObject(hdc, hfont);
+
+    SetBkMode(hdc, OPAQUE);
+    SetBkColor(hdc, RGB(0, 0, 0));
+    SetTextColor(hdc, RGB(255, 255, 255));
+    std::memset(bits, 0, static_cast<size_t>(kGdiAtlasW) * kGdiAtlasH * 4);
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    const int row_h = std::max<int>(kGdiFontHeightPx, tm.tmHeight) + 2;
+    g_font_line_height = static_cast<float>(tm.tmHeight > 0 ? tm.tmHeight : kGdiFontHeightPx);
+
+    std::vector<uint32_t> codepoints;
+    codepoints.reserve(384);
+    for (uint32_t cp = 0x0020; cp <= 0x007E; ++cp) codepoints.push_back(cp);
+    for (uint32_t cp = 0x0400; cp <= 0x04FF; ++cp) codepoints.push_back(cp);
+    static constexpr uint32_t kExtraCps[] = {
+        0x2116, // №
+        0x00AB, // «
+        0x00BB, // »
+        0x2013, // –
+        0x2014, // —
+        0x2026, // …
+        0x2022, // •
+        0x00B1, // ±
+        0x00D7, // ×
+    };
+    for (uint32_t cp : kExtraCps) codepoints.push_back(cp);
+
+    constexpr int kPad = 2;
+    int pen_x = kPad;
+    int pen_y = kPad;
+
+    for (uint32_t cp : codepoints) {
+        if (cp > 0xFFFFu) continue;
+        wchar_t wc = static_cast<wchar_t>(cp);
+        SIZE sz{};
+        if (!GetTextExtentPoint32W(hdc, &wc, 1, &sz) || sz.cx <= 0 || sz.cy <= 0) {
+            continue;
+        }
+        if (pen_x + sz.cx + kPad >= static_cast<int>(kGdiAtlasW)) {
+            pen_x = kPad;
+            pen_y += row_h + kPad;
+        }
+        if (pen_y + row_h + kPad >= static_cast<int>(kGdiAtlasH)) {
+            break;
+        }
+
+        TextOutW(hdc, pen_x, pen_y, &wc, 1);
+
+        GlyphInfo gi{};
+        gi.u1 = static_cast<float>(pen_x) / static_cast<float>(kGdiAtlasW);
+        gi.v1 = static_cast<float>(pen_y) / static_cast<float>(kGdiAtlasH);
+        gi.u2 = static_cast<float>(pen_x + sz.cx) / static_cast<float>(kGdiAtlasW);
+        gi.v2 = static_cast<float>(pen_y + sz.cy) / static_cast<float>(kGdiAtlasH);
+        gi.w = static_cast<float>(sz.cx);
+        gi.h = static_cast<float>(sz.cy);
+        gi.advance = static_cast<float>(sz.cx);
+        g_glyphs[cp] = gi;
+
+        pen_x += sz.cx + kPad;
+    }
+
+    GdiFlush();
+
+    const auto* src = static_cast<const uint8_t*>(bits);
+    const size_t total = static_cast<size_t>(kGdiAtlasW) * kGdiAtlasH;
+    for (size_t i = 0; i < total; ++i) {
+        out_atlas[i] = src[i * 4 + 1]; // green channel (antialiased grayscale)
+    }
+
+    SelectObject(hdc, old_font);
+    SelectObject(hdc, old_bmp);
+    DeleteObject(hfont);
+    DeleteObject(hbmp);
+    DeleteDC(hdc);
+    return !g_glyphs.empty();
+}
+
+const GlyphInfo* lookup_glyph(uint32_t cp) {
+    auto it = g_glyphs.find(cp);
+    if (it != g_glyphs.end()) {
+        return &it->second;
+    }
+    auto q = g_glyphs.find('?');
+    return q != g_glyphs.end() ? &q->second : nullptr;
+}
+
+float measure_text_px(std::string_view text, float font_px) {
+    const float scale = (g_font_line_height > 0.0f) ? (font_px / g_font_line_height) : 1.0f;
+    float w = 0.0f;
+    const char* p = text.data();
+    const char* end = p + text.size();
+    while (p < end) {
+        const uint32_t cp = next_utf8_codepoint(p, end);
+        if (const GlyphInfo* gi = lookup_glyph(cp)) {
+            w += gi->advance * scale;
+        }
+    }
+    return w;
+}
+
+std::vector<std::string> wrap_text_utf8(std::string_view text, float max_width_px, float font_px) {
+    std::vector<std::string> lines;
+    if (text.empty()) {
+        return lines;
+    }
+
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string_view para = (nl == std::string_view::npos)
+            ? text.substr(pos)
+            : text.substr(pos, nl - pos);
+
+        if (para.empty()) {
+            lines.emplace_back();
+        } else {
+            std::string current;
+            size_t wp = 0;
+            while (wp < para.size()) {
+                while (wp < para.size() && para[wp] == ' ') ++wp;
+                if (wp >= para.size()) break;
+                size_t we = para.find(' ', wp);
+                if (we == std::string_view::npos) we = para.size();
+                std::string_view word = para.substr(wp, we - wp);
+                wp = we;
+
+                std::string candidate = current.empty() ? std::string(word) : (current + " " + std::string(word));
+                if (current.empty() || measure_text_px(candidate, font_px) <= max_width_px) {
+                    current = std::move(candidate);
+                } else {
+                    lines.push_back(std::move(current));
+                    current = std::string(word);
+                }
+            }
+            if (!current.empty()) {
+                lines.push_back(std::move(current));
+            }
+        }
+
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+// Fallback 8x8 atlas constants retained only if GDI init fails
 constexpr UINT kAtlasCols = 16;
 constexpr UINT kAtlasRows = 6;
 constexpr UINT kAtlasW = kAtlasCols * 8;
@@ -262,6 +496,7 @@ std::atomic<bool> g_logged_resize1_entry{false};
 std::atomic<bool> g_logged_device_check{false};
 std::atomic<bool> g_logged_pipeline_status{false};
 std::atomic<bool> g_umg_dump_done{false};
+std::atomic<void (*)()> g_shutdown_callback{nullptr};
 std::atomic<bool> g_umg_dump_manual_requested{false};
 std::filesystem::path g_umg_dump_path;
 std::mutex g_umg_dump_mutex;
@@ -647,7 +882,50 @@ std::string read_clipboard_utf8() {
     return result;
 }
 
+LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+
+struct ModalBtnRect {
+    int x = 0, y = 0, w = 0, h = 0;
+    int action = 0; // 1=Primary/Next, 2=Prev, 3=Close, 4=Done
+};
+std::mutex g_modal_layout_mutex;
+std::vector<ModalBtnRect> g_modal_btn_rects;
+std::atomic<bool> g_notif_dirty{false};
+HANDLE g_notif_event = nullptr;
+std::atomic<int> g_modal_hover_action{0};
+std::atomic<bool> g_modal_cursor_saved{false};
+RECT g_modal_saved_clip{};
+bool g_modal_had_clip = false;
+static void wake_notif_thread_from_wndproc() {
+    g_notif_dirty.store(true, std::memory_order_release);
+    if (g_notif_event) {
+        SetEvent(g_notif_event);
+    }
+}
+
 LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_DESTROY || msg == WM_NCDESTROY) {
+        WNDPROC orig = g_dx.orig_wndproc.exchange(nullptr, std::memory_order_acq_rel);
+        if (hwnd && hwnd == g_dx.hwnd) {
+            if (orig) {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+            }
+            g_dx.hwnd = nullptr;
+            // Forward before tearing down runtime, or tear down right after forwarding.
+            LRESULT res = orig ? CallWindowProcW(orig, hwnd, msg, wparam, lparam) : DefWindowProcW(hwnd, msg, wparam, lparam);
+            if (msg == WM_DESTROY) {
+                // Ensure D3D11/D3D11On12 overlay, hooks, and managed runtime are shut down cleanly outside DllMain.
+                if (auto cb = g_shutdown_callback.load(std::memory_order_acquire)) {
+                    cb();
+                } else {
+                    OverlayManager::instance().shutdown();
+                }
+            }
+            return res;
+        }
+        return orig ? CallWindowProcW(orig, hwnd, msg, wparam, lparam) : DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
     switch (msg) {
         case WM_KILLFOCUS: {
             if (HookManager::instance().is_text_input_captured()) {
@@ -656,9 +934,34 @@ LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             HookManager::instance().dispatch_key_event(0, -1);
             break;
         }
+        case WM_SETCURSOR: {
+            if (OverlayManager::instance().is_modal_open()) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))); // IDC_ARROW
+                return TRUE;
+            }
+            break;
+        }
         case WM_MOUSEMOVE: {
-            g_dx.mouse_x.store(static_cast<int>(static_cast<short>(LOWORD(lparam))), std::memory_order_relaxed);
-            g_dx.mouse_y.store(static_cast<int>(static_cast<short>(HIWORD(lparam))), std::memory_order_relaxed);
+            const int mx = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int my = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            g_dx.mouse_x.store(mx, std::memory_order_relaxed);
+            g_dx.mouse_y.store(my, std::memory_order_relaxed);
+            if (OverlayManager::instance().is_modal_open()) {
+                int hovered = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_modal_layout_mutex);
+                    for (const auto& br : g_modal_btn_rects) {
+                        if (mx >= br.x && mx <= br.x + br.w && my >= br.y && my <= br.y + br.h) {
+                            hovered = br.action;
+                            break;
+                        }
+                    }
+                }
+                if (g_modal_hover_action.exchange(hovered, std::memory_order_relaxed) != hovered) {
+                    wake_notif_thread_from_wndproc();
+                }
+                return 0;
+            }
             break;
         }
         case WM_LBUTTONDOWN: {
@@ -666,6 +969,28 @@ LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
             g_dx.mouse_x.store(x, std::memory_order_relaxed);
             g_dx.mouse_y.store(y, std::memory_order_relaxed);
+            if (OverlayManager::instance().is_modal_open()) {
+                int action = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_modal_layout_mutex);
+                    for (const auto& br : g_modal_btn_rects) {
+                        if (x >= br.x && x <= br.x + br.w && y >= br.y && y <= br.y + br.h) {
+                            action = br.action;
+                            break;
+                        }
+                    }
+                }
+                if (action == 1) {
+                    OverlayManager::instance().modal_next_page();
+                } else if (action == 2) {
+                    OverlayManager::instance().modal_prev_page();
+                } else if (action == 3) {
+                    OverlayManager::instance().close_modal(0);
+                } else if (action == 4) {
+                    OverlayManager::instance().close_modal(1);
+                }
+                return 0;
+            }
             if (OverlayManager::instance().is_panel_open() && point_in_button(x, y)) {
                 OverlayManager::instance().toggle_panel();
                 return 0;
@@ -699,6 +1024,18 @@ LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         }
         case WM_KEYDOWN:
         case WM_KEYUP: {
+            if (OverlayManager::instance().is_modal_open()) {
+                if (msg == WM_KEYDOWN) {
+                    if (wparam == VK_ESCAPE) {
+                        OverlayManager::instance().close_modal(0);
+                    } else if (wparam == VK_RIGHT || wparam == VK_RETURN) {
+                        OverlayManager::instance().modal_next_page();
+                    } else if (wparam == VK_LEFT) {
+                        OverlayManager::instance().modal_prev_page();
+                    }
+                }
+                return 0;
+            }
             if (UmgMenuManager::instance().is_editing_string()) {
                 if (msg == WM_KEYDOWN) {
                     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -708,6 +1045,11 @@ LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                         return 0;
                     }
                 }
+            } else if (wparam == VK_ESCAPE && UmgMenuManager::instance().is_menu_open()) {
+                if (msg == WM_KEYDOWN) {
+                    UmgMenuManager::instance().request_close();
+                }
+                return 0;
             } else if (HookManager::instance().is_text_input_captured()) {
                 if (msg == WM_KEYDOWN) {
                     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -782,6 +1124,22 @@ void release_pipeline() {
     safe_release(g_dx.context);
     safe_release(g_dx.device);
     g_dx.pipeline_ready = false;
+}
+
+void ensure_wndproc_hook(IDXGISwapChain* swap_chain) {
+    if (!swap_chain || g_dx.orig_wndproc.load(std::memory_order_acquire)) {
+        return;
+    }
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(swap_chain->GetDesc(&sd)) || !sd.OutputWindow) {
+        return;
+    }
+    if (!g_dx.orig_wndproc.load(std::memory_order_acquire)) {
+        g_dx.hwnd = sd.OutputWindow;
+        WNDPROC prev = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(g_dx.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&wndproc_hook)));
+        g_dx.orig_wndproc.store(prev, std::memory_order_release);
+    }
 }
 
 bool ensure_pipeline(IDXGISwapChain* swap_chain) {
@@ -862,12 +1220,7 @@ bool ensure_pipeline(IDXGISwapChain* swap_chain) {
         return false;
     }
 
-    if (sd.OutputWindow && !g_dx.orig_wndproc.load(std::memory_order_acquire)) {
-        g_dx.hwnd = sd.OutputWindow;
-        WNDPROC prev = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(g_dx.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&wndproc_hook)));
-        g_dx.orig_wndproc.store(prev, std::memory_order_release);
-    }
+    ensure_wndproc_hook(swap_chain);
 
     const UINT w = sd.BufferDesc.Width;
     const UINT h = sd.BufferDesc.Height;
@@ -973,27 +1326,39 @@ bool ensure_pipeline(IDXGISwapChain* swap_chain) {
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     g_dx.device->CreateBuffer(&cbd, nullptr, &g_dx.cb);
 
-    // Build 8x8 ASCII font atlas
-    std::array<uint8_t, kAtlasW * kAtlasH> atlas{};
-    for (int ch = 0; ch < 95; ++ch) {
-        const int col = ch % kAtlasCols;
-        const int row = ch / kAtlasCols;
-        for (int py = 0; py < 8; ++py) {
-            const uint8_t bits = kFont8x8[ch][py];
-            for (int px = 0; px < 8; ++px) {
-                // MSB is leftmost pixel in this font table? Wait: let's check 'A': {0x0C, 0x1E, ...}
-                // Wait: 0x0C = 00001100, 0x1E = 00011110, 0x33 = 00110011 -> LSB is leftmost!
-                const bool on = ((bits >> px) & 1) != 0;
-                const UINT ax = static_cast<UINT>(col * 8 + px);
-                const UINT ay = static_cast<UINT>(row * 8 + py);
-                atlas[ay * kAtlasW + ax] = on ? 255 : 0;
-            }
-        }
-    }
+    // Build GDI Unicode font atlas (ASCII + Cyrillic + punctuation)
+    std::vector<uint8_t> gdi_atlas;
+    bool using_gdi = build_gdi_font_atlas(gdi_atlas);
 
     D3D11_TEXTURE2D_DESC td{};
-    td.Width = kAtlasW;
-    td.Height = kAtlasH;
+    D3D11_SUBRESOURCE_DATA init_data{};
+    std::array<uint8_t, kAtlasW * kAtlasH> fallback_atlas{};
+
+    if (using_gdi) {
+        td.Width = kGdiAtlasW;
+        td.Height = kGdiAtlasH;
+        init_data.pSysMem = gdi_atlas.data();
+        init_data.SysMemPitch = kGdiAtlasW;
+    } else {
+        for (int ch = 0; ch < 95; ++ch) {
+            const int col = ch % kAtlasCols;
+            const int row = ch / kAtlasCols;
+            for (int py = 0; py < 8; ++py) {
+                const uint8_t bits = kFont8x8[ch][py];
+                for (int px = 0; px < 8; ++px) {
+                    const bool on = ((bits >> px) & 1) != 0;
+                    const UINT ax = static_cast<UINT>(col * 8 + px);
+                    const UINT ay = static_cast<UINT>(row * 8 + py);
+                    fallback_atlas[ay * kAtlasW + ax] = on ? 255 : 0;
+                }
+            }
+        }
+        td.Width = kAtlasW;
+        td.Height = kAtlasH;
+        init_data.pSysMem = fallback_atlas.data();
+        init_data.SysMemPitch = kAtlasW;
+    }
+
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R8_UNORM;
@@ -1001,16 +1366,13 @@ bool ensure_pipeline(IDXGISwapChain* swap_chain) {
     td.Usage = D3D11_USAGE_IMMUTABLE;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SUBRESOURCE_DATA init_data{};
-    init_data.pSysMem = atlas.data();
-    init_data.SysMemPitch = kAtlasW;
     g_dx.device->CreateTexture2D(&td, &init_data, &g_dx.font_tex);
     if (g_dx.font_tex) {
         g_dx.device->CreateShaderResourceView(g_dx.font_tex, nullptr, &g_dx.font_srv);
     }
 
     D3D11_SAMPLER_DESC sd_samp{};
-    sd_samp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd_samp.Filter = using_gdi ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
     sd_samp.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd_samp.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd_samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1074,28 +1436,55 @@ void push_border(std::vector<Vertex2D>& verts, float x, float y, float w, float 
     push_rect(verts, x + w - t, y + t, t, h - 2 * t, c);
 }
 
-void push_text(std::vector<Vertex2D>& verts, float x, float y, float scale, Color4 c, std::string_view text) {
-    float cx = x;
-    const float adv = 8.0f * scale;
-    for (char ch : text) {
-        if (ch < 32 || ch > 126) ch = '?';
-        const int idx = ch - 32;
-        const int col = idx % kAtlasCols;
-        const int row = idx / kAtlasCols;
-        const float u1 = static_cast<float>(col * 8) / static_cast<float>(kAtlasW);
-        const float v1 = static_cast<float>(row * 8) / static_cast<float>(kAtlasH);
-        const float u2 = static_cast<float>(col * 8 + 8) / static_cast<float>(kAtlasW);
-        const float v2 = static_cast<float>(row * 8 + 8) / static_cast<float>(kAtlasH);
+void push_text_px(std::vector<Vertex2D>& verts, float x, float y, float font_px, Color4 c, std::string_view text) {
+    if (g_glyphs.empty()) {
+        float cx = x;
+        const float adv = font_px * 0.72f;
+        for (char ch : text) {
+            if (static_cast<unsigned char>(ch) < 32 || static_cast<unsigned char>(ch) > 126) ch = '?';
+            const int idx = ch - 32;
+            const int col = idx % kAtlasCols;
+            const int row = idx / kAtlasCols;
+            const float u1 = static_cast<float>(col * 8) / static_cast<float>(kAtlasW);
+            const float v1 = static_cast<float>(row * 8) / static_cast<float>(kAtlasH);
+            const float u2 = static_cast<float>(col * 8 + 8) / static_cast<float>(kAtlasW);
+            const float v2 = static_cast<float>(row * 8 + 8) / static_cast<float>(kAtlasH);
 
-        const float x1 = cx, y1 = y, x2 = cx + adv, y2 = y + adv;
-        verts.push_back({x1, y1, u1, v1, c.r, c.g, c.b, c.a});
-        verts.push_back({x2, y1, u2, v1, c.r, c.g, c.b, c.a});
-        verts.push_back({x2, y2, u2, v2, c.r, c.g, c.b, c.a});
-        verts.push_back({x1, y1, u1, v1, c.r, c.g, c.b, c.a});
-        verts.push_back({x2, y2, u2, v2, c.r, c.g, c.b, c.a});
-        verts.push_back({x1, y2, u1, v2, c.r, c.g, c.b, c.a});
-        cx += adv;
+            const float x1 = cx, y1 = y, x2 = cx + adv, y2 = y + font_px;
+            verts.push_back({x1, y1, u1, v1, c.r, c.g, c.b, c.a});
+            verts.push_back({x2, y1, u2, v1, c.r, c.g, c.b, c.a});
+            verts.push_back({x2, y2, u2, v2, c.r, c.g, c.b, c.a});
+            verts.push_back({x1, y1, u1, v1, c.r, c.g, c.b, c.a});
+            verts.push_back({x2, y2, u2, v2, c.r, c.g, c.b, c.a});
+            verts.push_back({x1, y2, u1, v2, c.r, c.g, c.b, c.a});
+            cx += adv;
+        }
+        return;
     }
+
+    const float scale = (g_font_line_height > 0.0f) ? (font_px / g_font_line_height) : 1.0f;
+    float cx = x;
+    const char* p = text.data();
+    const char* end = p + text.size();
+    while (p < end) {
+        const uint32_t cp = next_utf8_codepoint(p, end);
+        const GlyphInfo* gi = lookup_glyph(cp);
+        if (!gi) continue;
+        const float gw = gi->w * scale;
+        const float gh = gi->h * scale;
+        const float x1 = cx, y1 = y, x2 = cx + gw, y2 = y + gh;
+        verts.push_back({x1, y1, gi->u1, gi->v1, c.r, c.g, c.b, c.a});
+        verts.push_back({x2, y1, gi->u2, gi->v1, c.r, c.g, c.b, c.a});
+        verts.push_back({x2, y2, gi->u2, gi->v2, c.r, c.g, c.b, c.a});
+        verts.push_back({x1, y1, gi->u1, gi->v1, c.r, c.g, c.b, c.a});
+        verts.push_back({x2, y2, gi->u2, gi->v2, c.r, c.g, c.b, c.a});
+        verts.push_back({x1, y2, gi->u1, gi->v2, c.r, c.g, c.b, c.a});
+        cx += gi->advance * scale;
+    }
+}
+
+void push_text(std::vector<Vertex2D>& verts, float x, float y, float scale, Color4 c, std::string_view text) {
+    push_text_px(verts, x, y, 13.0f * scale, c, text);
 }
 
 void render_overlay(IDXGISwapChain* swap_chain) {
@@ -1107,59 +1496,63 @@ void render_overlay(IDXGISwapChain* swap_chain) {
     if (GetAsyncKeyState(VK_F10) & 1) {
         OverlayManager::instance().toggle_panel();
     }
-    if ((GetAsyncKeyState(VK_ESCAPE) & 1) &&
-        UmgMenuManager::instance().is_menu_open() &&
-        !UmgMenuManager::instance().is_editing_string()) {
-        UmgMenuManager::instance().request_close();
+
+    // Always install WndProc hook (for MCM text input, Escape handling, WM_DESTROY cleanup)
+    // without touching D3D11/D3D11On12 or the DX12 SwapChain.
+    ensure_wndproc_hook(swap_chain);
+
+    // IMPORTANT: Never initialize or touch D3D11On12 / DX12 SwapChain unless the F10 panel is open.
+    // Toasts and banner are rendered via a separate click-through Layered Win32 window to avoid
+    // DXGI_ERROR_DEVICE_REMOVED (887A002B) on UE4 DX12 + XeSS Frame Generation.
+    auto& mgr = OverlayManager::instance();
+    if (!mgr.is_panel_open()) {
+        return;
     }
 
     if (!ensure_pipeline(swap_chain)) {
         return;
     }
 
-    auto& mgr = OverlayManager::instance();
-    if (!mgr.is_panel_open()) {
-        return;
-    }
-
     std::vector<Vertex2D> verts;
     verts.reserve(2048);
 
-    const bool hovered = point_in_button(
-        g_dx.mouse_x.load(std::memory_order_relaxed),
-        g_dx.mouse_y.load(std::memory_order_relaxed));
-
-    // Top-left "Mods (Longhouse)" button (visible when panel is open via F10)
-    push_rect(verts, kBtnX, kBtnY, kBtnW, kBtnH, hovered ? kColBgHover : kColBg);
-    push_border(verts, kBtnX, kBtnY, kBtnW, kBtnH, 2.0f, kColGold);
-    push_text(verts, kBtnX + 14.0f, kBtnY + 11.0f, 1.35f, kColText, "Mods (Longhouse)");
-
-    // Expanded panel
     {
-        const auto mods = mgr.mods();
-        const std::string status_str = mgr.status();
-        const size_t rows = std::max<size_t>(1, mods.size());
-        const float panel_h = 84.0f + static_cast<float>(rows) * 26.0f + 16.0f;
+        const bool hovered = point_in_button(
+            g_dx.mouse_x.load(std::memory_order_relaxed),
+            g_dx.mouse_y.load(std::memory_order_relaxed));
 
-        push_rect(verts, kPanelX, kPanelY, kPanelW, panel_h, kColPanelBg);
-        push_border(verts, kPanelX, kPanelY, kPanelW, panel_h, 2.0f, kColGold);
+        // Top-left "Mods (Longhouse)" button (visible when panel is open via F10)
+        push_rect(verts, kBtnX, kBtnY, kBtnW, kBtnH, hovered ? kColBgHover : kColBg);
+        push_border(verts, kBtnX, kBtnY, kBtnW, kBtnH, 2.0f, kColGold);
+        push_text(verts, kBtnX + 14.0f, kBtnY + 9.0f, 1.35f, kColText, "Mods (Longhouse)");
 
-        push_text(verts, kPanelX + 14.0f, kPanelY + 14.0f, 1.4f, kColGold, "Longhouse Mods");
-        push_text(verts, kPanelX + kPanelW - 64.0f, kPanelY + 16.0f, 1.1f, kColMuted, "[F10]");
-        push_text(verts, kPanelX + 14.0f, kPanelY + 40.0f, 1.1f, kColText, status_str);
-        push_rect(verts, kPanelX + 12.0f, kPanelY + 62.0f, kPanelW - 24.0f, 1.0f, kColDivider);
+        // Expanded panel
+        {
+            const auto mods = mgr.mods();
+            const std::string status_str = mgr.status();
+            const size_t rows = std::max<size_t>(1, mods.size());
+            const float panel_h = 84.0f + static_cast<float>(rows) * 26.0f + 16.0f;
 
-        float row_y = kPanelY + 74.0f;
-        if (mods.empty()) {
-            push_text(verts, kPanelX + 14.0f, row_y, 1.15f, kColMuted, "No mods registered.");
-        } else {
-            for (const auto& m : mods) {
-                std::string line = m.name + " v" + m.version;
-                if (!m.author.empty()) {
-                    line += " - " + m.author;
+            push_rect(verts, kPanelX, kPanelY, kPanelW, panel_h, kColPanelBg);
+            push_border(verts, kPanelX, kPanelY, kPanelW, panel_h, 2.0f, kColGold);
+
+            push_text(verts, kPanelX + 14.0f, kPanelY + 14.0f, 1.4f, kColGold, "Longhouse Mods");
+            push_text(verts, kPanelX + kPanelW - 64.0f, kPanelY + 16.0f, 1.1f, kColMuted, "[F10]");
+            push_text(verts, kPanelX + 14.0f, kPanelY + 40.0f, 1.1f, kColText, status_str);
+            push_rect(verts, kPanelX + 12.0f, kPanelY + 62.0f, kPanelW - 24.0f, 1.0f, kColDivider);
+
+            float row_y = kPanelY + 74.0f;
+            if (mods.empty()) {
+                push_text(verts, kPanelX + 14.0f, row_y, 1.15f, kColMuted, "No mods registered.");
+            } else {
+                for (const auto& m : mods) {
+                    std::string line = m.name + " v" + m.version;
+                    if (!m.author.empty()) {
+                        line += " - " + m.author;
+                    }
+                    push_text(verts, kPanelX + 14.0f, row_y, 1.15f, kColText, line);
+                    row_y += 26.0f;
                 }
-                push_text(verts, kPanelX + 14.0f, row_y, 1.15f, kColText, line);
-                row_y += 26.0f;
             }
         }
     }
@@ -1506,7 +1899,624 @@ bool OverlayManager::initialize() {
     return initialized_;
 }
 
+void OverlayManager::set_shutdown_callback(void (*callback)()) {
+    g_shutdown_callback.store(callback, std::memory_order_release);
+}
+
+// ============================================================================
+// Click-through Layered Win32 Notification Overlay (Toasts & Banner)
+// Completely decoupled from DX11/D3D11On12/DX12 SwapChain to prevent device loss.
+// ============================================================================
+
+constexpr wchar_t kNotifWindowClass[] = L"LonghouseNotificationOverlayClass";
+
+std::mutex g_notif_thread_mutex;
+std::thread g_notif_thread;
+std::atomic<bool> g_notif_stop{false};
+
+std::wstring utf8_to_wide_notif(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+HWND find_game_window_for_notif(HWND self_hwnd) {
+    if (g_dx.hwnd && IsWindow(g_dx.hwnd)) {
+        return g_dx.hwnd;
+    }
+    struct SearchCtx {
+        DWORD pid;
+        HWND self;
+        HWND found;
+    } ctx{GetCurrentProcessId(), self_hwnd, nullptr};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lparam) -> BOOL {
+            auto* c = reinterpret_cast<SearchCtx*>(lparam);
+            if (!hwnd || hwnd == c->self || !IsWindowVisible(hwnd)) {
+                return TRUE;
+            }
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid != c->pid) {
+                return TRUE;
+            }
+            RECT rc{};
+            if (GetClientRect(hwnd, &rc) && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 200) {
+                c->found = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+void blend_pixel_premul(uint32_t& dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (sa == 0) return;
+    if (sa == 255) {
+        dst = (255u << 24) | (static_cast<uint32_t>(sr) << 16) |
+              (static_cast<uint32_t>(sg) << 8) | static_cast<uint32_t>(sb);
+        return;
+    }
+    const uint32_t inv_a = 255u - sa;
+    const uint32_t da = (dst >> 24) & 0xFFu;
+    const uint32_t dr = (dst >> 16) & 0xFFu;
+    const uint32_t dg = (dst >> 8) & 0xFFu;
+    const uint32_t db = dst & 0xFFu;
+
+    const uint32_t out_a = sa + ((da * inv_a + 127u) / 255u);
+    const uint32_t out_r = ((sr * sa + 127u) / 255u) + ((dr * inv_a + 127u) / 255u);
+    const uint32_t out_g = ((sg * sa + 127u) / 255u) + ((dg * inv_a + 127u) / 255u);
+    const uint32_t out_b = ((sb * sa + 127u) / 255u) + ((db * inv_a + 127u) / 255u);
+    dst = (std::min<uint32_t>(out_a, 255u) << 24) |
+          (std::min<uint32_t>(out_r, 255u) << 16) |
+          (std::min<uint32_t>(out_g, 255u) << 8) |
+          std::min<uint32_t>(out_b, 255u);
+}
+
+void fill_rect_premul(
+    uint32_t* buf, int bw, int bh,
+    int x, int y, int w, int h,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const int x0 = (std::max)(0, x);
+    const int y0 = (std::max)(0, y);
+    const int x1 = (std::min)(bw, x + w);
+    const int y1 = (std::min)(bh, y + h);
+    for (int py = y0; py < y1; ++py) {
+        uint32_t* row = buf + static_cast<size_t>(py) * bw;
+        for (int px = x0; px < x1; ++px) {
+            blend_pixel_premul(row[px], r, g, b, a);
+        }
+    }
+}
+
+void stroke_rect_premul(
+    uint32_t* buf, int bw, int bh,
+    int x, int y, int w, int h, int t,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    fill_rect_premul(buf, bw, bh, x, y, w, t, r, g, b, a);
+    fill_rect_premul(buf, bw, bh, x, y + h - t, w, t, r, g, b, a);
+    fill_rect_premul(buf, bw, bh, x, y + t, t, h - 2 * t, r, g, b, a);
+    fill_rect_premul(buf, bw, bh, x + w - t, y + t, t, h - 2 * t, r, g, b, a);
+}
+
+struct DibSurface {
+    HDC hdc = nullptr;
+    HBITMAP hbmp = nullptr;
+    HGDIOBJ old_bmp = nullptr;
+    uint32_t* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+
+    bool ensure(int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        if (hdc && hbmp && pixels && width == w && height == h) {
+            return true;
+        }
+        release();
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        hdc = CreateCompatibleDC(nullptr);
+        if (!hdc) return false;
+        hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!hbmp || !bits) {
+            release();
+            return false;
+        }
+        old_bmp = SelectObject(hdc, hbmp);
+        pixels = static_cast<uint32_t*>(bits);
+        width = w;
+        height = h;
+        return true;
+    }
+
+    void clear() {
+        if (pixels && width > 0 && height > 0) {
+            std::memset(pixels, 0, static_cast<size_t>(width) * height * sizeof(uint32_t));
+        }
+    }
+
+    void release() {
+        if (hdc && old_bmp) {
+            SelectObject(hdc, old_bmp);
+            old_bmp = nullptr;
+        }
+        if (hbmp) {
+            DeleteObject(hbmp);
+            hbmp = nullptr;
+        }
+        if (hdc) {
+            DeleteDC(hdc);
+            hdc = nullptr;
+        }
+        pixels = nullptr;
+        width = 0;
+        height = 0;
+    }
+
+    ~DibSurface() { release(); }
+};
+
+void draw_text_mask_premul(
+    DibSurface& dst,
+    DibSurface& mask,
+    HFONT font,
+    const std::wstring& text,
+    int x, int y, int w, int h,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+    UINT format) {
+    if (text.empty() || w <= 0 || h <= 0 || !font) return;
+    if (!mask.ensure(w, h)) return;
+    mask.clear();
+
+    HGDIOBJ old_font = SelectObject(mask.hdc, font);
+    SetBkMode(mask.hdc, OPAQUE);
+    SetBkColor(mask.hdc, RGB(0, 0, 0));
+    SetTextColor(mask.hdc, RGB(255, 255, 255));
+
+    RECT rc{0, 0, w, h};
+    DrawTextW(mask.hdc, text.c_str(), static_cast<int>(text.size()), &rc, format);
+    GdiFlush();
+    SelectObject(mask.hdc, old_font);
+
+    for (int py = 0; py < h; ++py) {
+        const int dy = y + py;
+        if (dy < 0 || dy >= dst.height) continue;
+        const uint32_t* mrow = mask.pixels + static_cast<size_t>(py) * w;
+        uint32_t* drow = dst.pixels + static_cast<size_t>(dy) * dst.width;
+        for (int px = 0; px < w; ++px) {
+            const int dx = x + px;
+            if (dx < 0 || dx >= dst.width) continue;
+            const uint8_t cov = static_cast<uint8_t>((mrow[px] >> 8) & 0xFFu); // green channel
+            if (cov == 0) continue;
+            const uint8_t eff_a = static_cast<uint8_t>((static_cast<uint32_t>(cov) * a + 127u) / 255u);
+            blend_pixel_premul(drow[dx], r, g, b, eff_a);
+        }
+    }
+}
+
+std::string build_notif_signature(
+    const std::vector<OverlayToastEntry>& toasts,
+    bool banner_vis,
+    const std::string& banner,
+    const OverlayModalState& modal,
+    int hover_action) {
+    std::string sig;
+    sig.reserve(512);
+    sig += modal.open ? ("M1:" + modal.id + ":" + std::to_string(modal.current_page) + ":" + std::to_string(hover_action) + ":") : "M0:";
+    sig += banner_vis ? "B1:" : "B0:";
+    sig += banner;
+    sig += "|T";
+    sig += std::to_string(toasts.size());
+    for (const auto& t : toasts) {
+        sig += "|";
+        sig += t.key;
+        sig += "#";
+        sig += std::to_string(t.severity);
+        sig += ":";
+        sig += t.text;
+    }
+    return sig;
+}
+
+LRESULT CALLBACK notif_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
+    }
+    if (msg == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATE;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void notif_thread_proc() {
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &notif_wndproc;
+    wc.hInstance = hinst;
+    wc.lpszClassName = kNotifWindowClass;
+    RegisterClassExW(&wc);
+
+    HWND notif_hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        kNotifWindowClass,
+        L"",
+        WS_POPUP,
+        0, 0, 1, 1,
+        nullptr, nullptr, hinst, nullptr);
+
+    HFONT toast_font = CreateFontW(
+        -18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT banner_font = CreateFontW(
+        -20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+    DibSurface surface;
+    DibSurface mask;
+    std::string last_sig;
+    RECT last_rect{};
+    bool currently_visible = false;
+
+    while (!g_notif_stop.load(std::memory_order_acquire)) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (g_notif_stop.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        auto& mgr = OverlayManager::instance();
+        const auto toasts = mgr.active_toasts();
+        bool banner_vis = false;
+        const std::string banner = mgr.banner_text(&banner_vis);
+        const OverlayModalState modal = mgr.modal_snapshot();
+        const bool has_banner = banner_vis && !banner.empty();
+        const bool has_modal = modal.open;
+        const bool has_content = !toasts.empty() || has_banner || has_modal;
+        const int hover_action = g_modal_hover_action.load(std::memory_order_relaxed);
+
+        HWND game_hwnd = find_game_window_for_notif(notif_hwnd);
+        const bool game_ok = game_hwnd && IsWindowVisible(game_hwnd) && !IsIconic(game_hwnd);
+
+        if (!notif_hwnd || !has_content || !game_ok) {
+            if (currently_visible && notif_hwnd) {
+                ShowWindow(notif_hwnd, SW_HIDE);
+                currently_visible = false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_modal_layout_mutex);
+                g_modal_btn_rects.clear();
+            }
+            last_sig.clear();
+            g_notif_dirty.store(false, std::memory_order_relaxed);
+            MsgWaitForMultipleObjects(1, &g_notif_event, FALSE, 150, QS_ALLINPUT);
+            continue;
+        }
+
+        RECT client{};
+        POINT origin{0, 0};
+        if (!GetClientRect(game_hwnd, &client) || !ClientToScreen(game_hwnd, &origin)) {
+            MsgWaitForMultipleObjects(1, &g_notif_event, FALSE, 100, QS_ALLINPUT);
+            continue;
+        }
+        const int cw = client.right - client.left;
+        const int ch = client.bottom - client.top;
+        if (cw < 100 || ch < 100) {
+            MsgWaitForMultipleObjects(1, &g_notif_event, FALSE, 100, QS_ALLINPUT);
+            continue;
+        }
+
+        RECT screen_rect{origin.x, origin.y, origin.x + cw, origin.y + ch};
+        const std::string sig = build_notif_signature(toasts, has_banner, banner, modal, hover_action);
+        const bool rect_changed =
+            (screen_rect.left != last_rect.left || screen_rect.top != last_rect.top ||
+             screen_rect.right != last_rect.right || screen_rect.bottom != last_rect.bottom);
+        const bool need_redraw =
+            !currently_visible || rect_changed || sig != last_sig ||
+            g_notif_dirty.exchange(false, std::memory_order_acq_rel);
+
+        if (need_redraw && surface.ensure(cw, ch)) {
+            surface.clear();
+
+            // Top-center banner (or bottom-center dialogue subtitle when prefixed with "[SUBTITLE]")
+            if (has_banner && banner_font) {
+                constexpr std::string_view kSubtitlePrefix = "[SUBTITLE]";
+                const bool is_subtitle =
+                    banner.size() >= kSubtitlePrefix.size() &&
+                    std::string_view(banner.data(), kSubtitlePrefix.size()) == kSubtitlePrefix;
+                std::string_view display_text = is_subtitle
+                    ? std::string_view(banner).substr(kSubtitlePrefix.size())
+                    : std::string_view(banner);
+                while (!display_text.empty() && display_text.front() == ' ') {
+                    display_text.remove_prefix(1);
+                }
+
+                if (!display_text.empty()) {
+                    const std::wstring wbanner = utf8_to_wide_notif(display_text);
+                    const int kPadX = is_subtitle ? 22 : 24;
+                    const int kPadY = is_subtitle ? 8 : 10;
+                    const int max_text_w = (std::max)(260, static_cast<int>(cw * (is_subtitle ? 0.68f : 0.65f)) - kPadX * 2);
+
+                    HGDIOBJ old_f = SelectObject(surface.hdc, banner_font);
+                    RECT calc{0, 0, max_text_w, 0};
+                    DrawTextW(surface.hdc, wbanner.c_str(), static_cast<int>(wbanner.size()), &calc,
+                              DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                    SelectObject(surface.hdc, old_f);
+
+                    const int tw = (std::max)(1, static_cast<int>(calc.right - calc.left));
+                    const int th = (std::max)(1, static_cast<int>(calc.bottom - calc.top));
+                    const int box_w = tw + kPadX * 2;
+                    const int box_h = th + kPadY * 2;
+                    const int bx = (cw - box_w) / 2;
+                    const int by = is_subtitle
+                        ? (std::max)(22, ch - 135 - box_h / 2)
+                        : 22;
+
+                    if (is_subtitle) {
+                        fill_rect_premul(surface.pixels, cw, ch, bx, by, box_w, box_h, 0x0D, 0x0B, 0x0A, 178);
+                        draw_text_mask_premul(
+                            surface, mask, banner_font, wbanner,
+                            bx + kPadX, by + kPadY, tw, th,
+                            0xFF, 0xFF, 0xFF, 255,
+                            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+                    } else {
+                        fill_rect_premul(surface.pixels, cw, ch, bx, by, box_w, box_h, 0x14, 0x11, 0x0E, 220);
+                        stroke_rect_premul(surface.pixels, cw, ch, bx, by, box_w, box_h, 2, 0xC8, 0xA2, 0x5A, 235);
+                        draw_text_mask_premul(
+                            surface, mask, banner_font, wbanner,
+                            bx + kPadX, by + kPadY, tw, th,
+                            0xF5, 0xEC, 0xD7, 255,
+                            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+                    }
+                }
+            }
+
+            // Bottom-left toast queue (up to 3 toasts)
+            if (!toasts.empty() && toast_font) {
+                constexpr int kToastW = 520;
+                constexpr int kPadX = 18;
+                constexpr int kPadY = 12;
+                constexpr int kAccentW = 4;
+                constexpr int kGap = 8;
+                const int max_text_w = kToastW - kAccentW - kPadX * 2 - 4;
+
+                int bottom_y = ch - 28;
+                for (auto it = toasts.rbegin(); it != toasts.rend(); ++it) {
+                    const std::wstring wtext = utf8_to_wide_notif(it->text);
+                    HGDIOBJ old_f = SelectObject(surface.hdc, toast_font);
+                    RECT calc{0, 0, max_text_w, 0};
+                    DrawTextW(surface.hdc, wtext.c_str(), static_cast<int>(wtext.size()), &calc,
+                              DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                    SelectObject(surface.hdc, old_f);
+
+                    const int th = (std::max)(22, static_cast<int>(calc.bottom - calc.top) + 6);
+                    const int box_h = th + kPadY * 2;
+                    const int tx = 24;
+                    const int ty = bottom_y - box_h;
+
+                    uint8_t ar = 0xC8, ag = 0xA2, ab = 0x5A; // Info: gold
+                    if (it->severity == 1) { ar = 0xE5; ag = 0x9A; ab = 0x24; } // Warn: amber
+                    else if (it->severity >= 2) { ar = 0xD9; ag = 0x4A; ab = 0x4A; } // Error: red
+
+                    fill_rect_premul(surface.pixels, cw, ch, tx, ty, kToastW, box_h, 0x16, 0x13, 0x10, 232);
+                    fill_rect_premul(surface.pixels, cw, ch, tx, ty, kAccentW, box_h, ar, ag, ab, 255);
+                    stroke_rect_premul(surface.pixels, cw, ch, tx, ty, kToastW, box_h, 1, ar, ag, ab, 130);
+                    draw_text_mask_premul(
+                        surface, mask, toast_font, wtext,
+                        tx + kAccentW + kPadX, ty + kPadY, max_text_w, th,
+                        0xF5, 0xEC, 0xD7, 255,
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+
+                    bottom_y = ty - kGap;
+                }
+            }
+
+            // Full-screen Multi-Page Modal Wizard (drawn over dim backdrop)
+            std::vector<ModalBtnRect> new_modal_rects;
+            if (has_modal && toast_font && banner_font) {
+                // Dim backdrop
+                fill_rect_premul(surface.pixels, cw, ch, 0, 0, cw, ch, 0x00, 0x00, 0x00, 174);
+
+                const int card_w = std::clamp(static_cast<int>(cw * 0.72f), 680, (std::min)(1180, cw - 40));
+                const int card_h = std::clamp(static_cast<int>(ch * 0.68f), 440, (std::min)(740, ch - 40));
+                const int cx = (cw - card_w) / 2;
+                const int cy = (ch - card_h) / 2;
+
+                fill_rect_premul(surface.pixels, cw, ch, cx, cy, card_w, card_h, 0x16, 0x13, 0x10, 245);
+                stroke_rect_premul(surface.pixels, cw, ch, cx, cy, card_w, card_h, 2, 0xC8, 0xA2, 0x5A, 255);
+
+                const int pad_x = 34;
+                const int title_y = cy + 24;
+                const std::wstring wtitle = utf8_to_wide_notif(modal.title);
+                draw_text_mask_premul(
+                    surface, mask, banner_font, wtitle,
+                    cx + pad_x, title_y, card_w - pad_x * 2, 34,
+                    0xC8, 0xA2, 0x5A, 255,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+                fill_rect_premul(surface.pixels, cw, ch, cx + pad_x, cy + 68, card_w - pad_x * 2, 1, 0xC8, 0xA2, 0x5A, 100);
+
+                // Page body
+                const size_t total_pages = modal.pages.size();
+                const size_t cur_idx = (total_pages > 0) ? (std::min)(modal.current_page, total_pages - 1) : 0;
+                const std::string& body_utf8 = (total_pages > 0) ? modal.pages[cur_idx] : std::string();
+                const std::wstring wbody = utf8_to_wide_notif(body_utf8);
+                const int body_y = cy + 86;
+                const int body_h = card_h - 86 - 84;
+                if (!wbody.empty() && body_h > 20) {
+                    draw_text_mask_premul(
+                        surface, mask, toast_font, wbody,
+                        cx + pad_x, body_y, card_w - pad_x * 2, body_h,
+                        0xF5, 0xEC, 0xD7, 255,
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                }
+
+                // Bottom divider
+                const int foot_y = cy + card_h - 70;
+                fill_rect_premul(surface.pixels, cw, ch, cx + pad_x, foot_y - 10, card_w - pad_x * 2, 1, 0xC8, 0xA2, 0x5A, 75);
+
+                auto draw_btn = [&](int bx, int by, int bw, int bh, const std::string& label, int action, bool primary) {
+                    const bool is_hov = (hover_action == action);
+                    const uint8_t br = primary ? (is_hov ? 0x4A : 0x38) : (is_hov ? 0x30 : 0x22);
+                    const uint8_t bg = primary ? (is_hov ? 0x3B : 0x2D) : (is_hov ? 0x2A : 0x1E);
+                    const uint8_t bb = primary ? (is_hov ? 0x20 : 0x18) : (is_hov ? 0x22 : 0x19);
+                    fill_rect_premul(surface.pixels, cw, ch, bx, by, bw, bh, br, bg, bb, 245);
+                    stroke_rect_premul(surface.pixels, cw, ch, bx, by, bw, bh, primary ? 2 : 1, 0xC8, 0xA2, 0x5A, is_hov ? 255 : 190);
+                    draw_text_mask_premul(
+                        surface, mask, toast_font, utf8_to_wide_notif(label),
+                        bx + 8, by, bw - 16, bh,
+                        0xF5, 0xEC, 0xD7, 255,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                    new_modal_rects.push_back(ModalBtnRect{bx, by, bw, bh, action});
+                };
+
+                const int btn_h = 40;
+                const int btn_y = foot_y + 6;
+                std::string close_lbl = modal.close_btn.empty() ? std::string("\xD0\x97\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8C") : modal.close_btn; // "Закрыть"
+                if (close_lbl.find("Esc") == std::string::npos) {
+                    close_lbl += " [Esc]";
+                }
+                std::string primary_lbl = modal.primary_btn.empty() ? std::string("\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB9\xD1\x82\xD0\xB8 \xD0\xBE\xD0\xB1\xD1\x83\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5") : modal.primary_btn; // "Пройти обучение"
+                if (primary_lbl.find("Enter") == std::string::npos) {
+                    primary_lbl += " [Enter]";
+                }
+
+                if (cur_idx == 0 && total_pages > 1) {
+                    const int close_w = 185;
+                    const int prim_w = 290;
+                    draw_btn(cx + card_w - pad_x - close_w, btn_y, close_w, btn_h, close_lbl, 3, false);
+                    draw_btn(cx + card_w - pad_x - close_w - 14 - prim_w, btn_y, prim_w, btn_h, primary_lbl, 1, true);
+                } else {
+                    if (total_pages > 1) {
+                        const std::string ind = std::to_string(cur_idx) + " / " + std::to_string(total_pages - 1);
+                        draw_text_mask_premul(
+                            surface, mask, toast_font, utf8_to_wide_notif(ind),
+                            cx + pad_x, btn_y, 120, btn_h,
+                            0xB8, 0xAD, 0x98, 255,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                    }
+                    int rx = cx + card_w - pad_x;
+                    const int close_w = 175;
+                    rx -= close_w;
+                    draw_btn(rx, btn_y, close_w, btn_h, close_lbl, 3, false);
+
+                    rx -= 12;
+                    if (cur_idx + 1 < total_pages) {
+                        const int next_w = 195;
+                        rx -= next_w;
+                        draw_btn(rx, btn_y, next_w, btn_h, "\xD0\x94\xD0\xB0\xD0\xBB\xD0\xB5\xD0\xB5 [\xE2\x86\x92 / Enter]", 1, true); // "Далее [→ / Enter]"
+                    } else {
+                        const int done_w = 180;
+                        rx -= done_w;
+                        draw_btn(rx, btn_y, done_w, btn_h, "\xD0\x93\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD0\xBE [Enter]", 4, true); // "Готово [Enter]"
+                    }
+
+                    if (cur_idx > 0) {
+                        rx -= 12;
+                        const int prev_w = 155;
+                        rx -= prev_w;
+                        draw_btn(rx, btn_y, prev_w, btn_h, "[\xE2\x86\x90] \xD0\x9D\xD0\xB0\xD0\xB7\xD0\xB0\xD0\xB4", 2, false); // "[←] Назад"
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_modal_layout_mutex);
+                g_modal_btn_rects = std::move(new_modal_rects);
+            }
+
+            POINT pt_src{0, 0};
+            POINT pt_dst{screen_rect.left, screen_rect.top};
+            SIZE win_sz{cw, ch};
+            BLENDFUNCTION bf{};
+            bf.BlendOp = AC_SRC_OVER;
+            bf.BlendFlags = 0;
+            bf.SourceConstantAlpha = 255;
+            bf.AlphaFormat = AC_SRC_ALPHA;
+
+            UpdateLayeredWindow(
+                notif_hwnd, nullptr, &pt_dst, &win_sz, surface.hdc, &pt_src, 0, &bf, ULW_ALPHA);
+            SetWindowPos(
+                notif_hwnd, HWND_TOPMOST,
+                screen_rect.left, screen_rect.top, cw, ch,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            currently_visible = true;
+            last_rect = screen_rect;
+            last_sig = sig;
+        }
+
+        MsgWaitForMultipleObjects(1, &g_notif_event, FALSE, 50, QS_ALLINPUT);
+    }
+
+    surface.release();
+    mask.release();
+    if (toast_font) DeleteObject(toast_font);
+    if (banner_font) DeleteObject(banner_font);
+    if (notif_hwnd) DestroyWindow(notif_hwnd);
+    UnregisterClassW(kNotifWindowClass, hinst);
+}
+
+void ensure_notif_thread_started() {
+    std::lock_guard<std::mutex> lock(g_notif_thread_mutex);
+    if (g_notif_thread.joinable()) {
+        return;
+    }
+    if (!g_notif_event) {
+        g_notif_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    g_notif_stop.store(false, std::memory_order_release);
+    g_notif_thread = std::thread(&notif_thread_proc);
+}
+
+void notify_notif_thread() {
+    g_notif_dirty.store(true, std::memory_order_release);
+    if (g_notif_event) {
+        SetEvent(g_notif_event);
+    }
+}
+
+void stop_notif_thread() {
+    std::thread local_thread;
+    {
+        std::lock_guard<std::mutex> lock(g_notif_thread_mutex);
+        g_notif_stop.store(true, std::memory_order_release);
+        if (g_notif_event) {
+            SetEvent(g_notif_event);
+        }
+        if (g_notif_thread.joinable()) {
+            local_thread = std::move(g_notif_thread);
+        }
+    }
+    if (local_thread.joinable()) {
+        local_thread.join();
+    }
+    std::lock_guard<std::mutex> lock(g_notif_thread_mutex);
+    if (g_notif_event) {
+        CloseHandle(g_notif_event);
+        g_notif_event = nullptr;
+    }
+}
+
 void OverlayManager::shutdown() {
+    stop_notif_thread();
     if (WNDPROC orig = g_dx.orig_wndproc.exchange(nullptr, std::memory_order_acq_rel)) {
         if (g_dx.hwnd) {
             SetWindowLongPtrW(g_dx.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
@@ -1973,6 +2983,252 @@ void OverlayManager::register_diagnostic(
 std::vector<ModDiagnosticEntry> OverlayManager::diagnostics() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
     return diagnostics_;
+}
+
+void OverlayManager::show_toast(std::string_view utf8_text, int32_t severity, float duration_seconds) {
+    if (utf8_text.empty()) {
+        return;
+    }
+    const float clamped_dur = (duration_seconds > 0.0f) ? std::clamp(duration_seconds, 1.0f, 60.0f) : 8.0f;
+    const int32_t clamped_sev = std::clamp(severity, 0, 2);
+    const auto now = std::chrono::steady_clock::now();
+    const auto expires = now + std::chrono::milliseconds(static_cast<int64_t>(clamped_dur * 1000.0f));
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        toasts_.erase(
+            std::remove_if(toasts_.begin(), toasts_.end(), [now](const OverlayToastEntry& t) {
+                return t.expires_at <= now;
+            }),
+            toasts_.end());
+        toasts_.push_back(OverlayToastEntry{std::string(), std::string(utf8_text), clamped_sev, expires});
+        while (toasts_.size() > 3) {
+            toasts_.erase(toasts_.begin());
+        }
+    }
+    ensure_notif_thread_started();
+    notify_notif_thread();
+}
+
+void OverlayManager::upsert_toast(std::string_view key, std::string_view utf8_text, int32_t severity, float duration_seconds) {
+    if (key.empty()) {
+        show_toast(utf8_text, severity, duration_seconds);
+        return;
+    }
+    if (utf8_text.empty()) {
+        dismiss_toast(key);
+        return;
+    }
+    const float clamped_dur = (duration_seconds > 0.0f) ? std::clamp(duration_seconds, 1.0f, 60.0f) : 8.0f;
+    const int32_t clamped_sev = std::clamp(severity, 0, 2);
+    const auto now = std::chrono::steady_clock::now();
+    const auto expires = now + std::chrono::milliseconds(static_cast<int64_t>(clamped_dur * 1000.0f));
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        toasts_.erase(
+            std::remove_if(toasts_.begin(), toasts_.end(), [now](const OverlayToastEntry& t) {
+                return t.expires_at <= now;
+            }),
+            toasts_.end());
+        bool updated = false;
+        for (auto& t : toasts_) {
+            if (t.key == key) {
+                t.text = std::string(utf8_text);
+                t.severity = clamped_sev;
+                t.expires_at = expires;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            toasts_.push_back(OverlayToastEntry{std::string(key), std::string(utf8_text), clamped_sev, expires});
+            while (toasts_.size() > 3) {
+                toasts_.erase(toasts_.begin());
+            }
+        }
+    }
+    ensure_notif_thread_started();
+    notify_notif_thread();
+}
+
+void OverlayManager::dismiss_toast(std::string_view key) {
+    if (key.empty()) {
+        return;
+    }
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        const size_t before = toasts_.size();
+        toasts_.erase(
+            std::remove_if(toasts_.begin(), toasts_.end(), [key](const OverlayToastEntry& t) {
+                return t.key == key;
+            }),
+            toasts_.end());
+        removed = (toasts_.size() != before);
+    }
+    if (removed) {
+        notify_notif_thread();
+    }
+}
+
+LhStatus OverlayManager::set_setting_category(std::string_view mod_id, std::string_view key, std::string_view category) {
+    if (mod_id.empty() || key.empty()) {
+        return LH_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    for (auto& s : settings_) {
+        if (s.mod_id == mod_id && s.key == key) {
+            s.category = std::string(category);
+            return LH_OK;
+        }
+    }
+    return LH_ERR_NOT_FOUND;
+}
+
+LhStatus OverlayManager::show_modal(
+    std::string_view id,
+    std::string_view title,
+    std::string_view pages_delimited,
+    std::string_view primary_btn,
+    std::string_view close_btn,
+    LhModalClosedCallback on_closed,
+    void* user_data) {
+    if (title.empty() && pages_delimited.empty()) {
+        return LH_ERR_INVALID_ARG;
+    }
+
+    std::vector<std::string> pages;
+    size_t start = 0;
+    while (start <= pages_delimited.size()) {
+        const size_t sep = pages_delimited.find('\x1E', start);
+        if (sep == std::string_view::npos) {
+            pages.emplace_back(pages_delimited.substr(start));
+            break;
+        }
+        pages.emplace_back(pages_delimited.substr(start, sep - start));
+        start = sep + 1;
+    }
+    if (pages.empty()) {
+        pages.emplace_back();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        modal_.open = true;
+        modal_.id = std::string(id);
+        modal_.title = std::string(title);
+        modal_.pages = std::move(pages);
+        modal_.current_page = 0;
+        modal_.primary_btn = std::string(primary_btn);
+        modal_.close_btn = std::string(close_btn);
+        modal_.on_closed = on_closed;
+        modal_.user_data = user_data;
+    }
+    g_modal_hover_action.store(0, std::memory_order_relaxed);
+    if (!g_modal_cursor_saved.exchange(true, std::memory_order_acq_rel)) {
+        g_modal_had_clip = (GetClipCursor(&g_modal_saved_clip) != FALSE);
+        ClipCursor(nullptr);
+        ShowCursor(TRUE);
+    }
+    ensure_notif_thread_started();
+    notify_notif_thread();
+    return LH_OK;
+}
+
+void OverlayManager::close_modal(int32_t completed_tour) {
+    LhModalClosedCallback cb = nullptr;
+    void* ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (!modal_.open) {
+            return;
+        }
+        modal_.open = false;
+        cb = modal_.on_closed;
+        ud = modal_.user_data;
+        modal_.on_closed = nullptr;
+        modal_.user_data = nullptr;
+        modal_.pages.clear();
+    }
+    if (g_modal_cursor_saved.exchange(false, std::memory_order_acq_rel)) {
+        if (g_modal_had_clip) {
+            ClipCursor(&g_modal_saved_clip);
+        }
+    }
+    g_modal_hover_action.store(0, std::memory_order_relaxed);
+    notify_notif_thread();
+    if (cb) {
+        cb(completed_tour, ud);
+    }
+}
+
+bool OverlayManager::is_modal_open() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return modal_.open;
+}
+
+OverlayModalState OverlayManager::modal_snapshot() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return modal_;
+}
+
+void OverlayManager::modal_next_page() {
+    bool should_close_done = false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (!modal_.open) return;
+        if (modal_.current_page + 1 < modal_.pages.size()) {
+            ++modal_.current_page;
+        } else {
+            should_close_done = true;
+        }
+    }
+    if (should_close_done) {
+        close_modal(1);
+    } else {
+        notify_notif_thread();
+    }
+}
+
+void OverlayManager::modal_prev_page() {
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (!modal_.open || modal_.current_page == 0) return;
+        --modal_.current_page;
+    }
+    notify_notif_thread();
+}
+
+void OverlayManager::set_banner(std::string_view utf8_text, bool visible) {
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        banner_text_ = std::string(utf8_text);
+        banner_visible_ = visible && !banner_text_.empty();
+    }
+    if (visible && !utf8_text.empty()) {
+        ensure_notif_thread_started();
+    }
+    notify_notif_thread();
+}
+
+std::vector<OverlayToastEntry> OverlayManager::active_toasts() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    toasts_.erase(
+        std::remove_if(toasts_.begin(), toasts_.end(), [now](const OverlayToastEntry& t) {
+            return t.expires_at <= now;
+        }),
+        toasts_.end());
+    return toasts_;
+}
+
+std::string OverlayManager::banner_text(bool* out_visible) const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (out_visible) {
+        *out_visible = banner_visible_;
+    }
+    return banner_text_;
 }
 
 } // namespace longhouse

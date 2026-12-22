@@ -193,6 +193,15 @@ public sealed class ModLoader
 
         foreach (var failed in failedMods)
         {
+            try
+            {
+                failed.Instance.OnUnload();
+            }
+            catch (Exception unloadEx)
+            {
+                _logger.Error($"Error unloading mod '{failed.Manifest.Id}' after OnInitialize failure: {unloadEx.Message}");
+            }
+
             _loadedMods.Remove(failed);
         }
 

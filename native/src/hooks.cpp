@@ -19,7 +19,7 @@ namespace longhouse {
 namespace {
 
 using ProcessEventNativeFn = void(__fastcall*)(void* obj, void* func, void* params);
-ProcessEventNativeFn g_original_process_event = nullptr;
+std::atomic<ProcessEventNativeFn> g_original_process_event{nullptr};
 
 void __fastcall process_event_detour(void* obj, void* func, void* params) {
     HookManager::instance().dispatch_process_event(
@@ -27,8 +27,8 @@ void __fastcall process_event_detour(void* obj, void* func, void* params) {
         func,
         params,
         [](void* o, void* f, void* p) {
-            if (g_original_process_event) {
-                g_original_process_event(o, f, p);
+            if (auto orig = g_original_process_event.load(std::memory_order_acquire)) {
+                orig(o, f, p);
             }
         });
 }
@@ -150,10 +150,10 @@ bool HookManager::install_process_event_hook(uintptr_t process_event_addr) {
         return false;
     }
 
-    g_original_process_event = reinterpret_cast<ProcessEventNativeFn>(trampoline);
+    g_original_process_event.store(reinterpret_cast<ProcessEventNativeFn>(trampoline), std::memory_order_release);
     if (enable_native_hook(handle) != LH_OK) {
         remove_native_hook(handle);
-        g_original_process_event = nullptr;
+        g_original_process_event.store(nullptr, std::memory_order_release);
         return false;
     }
 
@@ -165,6 +165,11 @@ void HookManager::shutdown() {
     {
         std::lock_guard<std::mutex> lock(ufunc_mutex_);
         ufunc_hooks_.clear();
+        unhooked_ufunc_cache_.clear();
+    }
+    if (GetCurrentThreadId() != game_thread_id_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> dlock(ufunc_dispatch_mutex_);
+        ufunc_dispatch_cv_.wait(dlock, [this] { return active_ufunc_dispatches_ == 0; });
     }
 
     std::lock_guard<std::mutex> lock(native_mutex_);
@@ -194,7 +199,7 @@ void HookManager::shutdown() {
 
     native_hooks_.clear();
     process_event_hook_handle_ = 0;
-    g_original_process_event = nullptr;
+    g_original_process_event.store(nullptr, std::memory_order_release);
     native_backend_initialized_ = false;
 }
 
@@ -238,22 +243,31 @@ LhStatus HookManager::unregister_ufunction_hook(uint64_t handle) {
         return LH_ERR_INVALID_ARG;
     }
 
-    std::lock_guard<std::mutex> lock(ufunc_mutex_);
-    auto it = std::remove_if(ufunc_hooks_.begin(), ufunc_hooks_.end(), [handle](const UFunctionHookEntry& e) {
-        return e.handle == handle;
-    });
+    {
+        std::lock_guard<std::mutex> lock(ufunc_mutex_);
+        auto it = std::remove_if(ufunc_hooks_.begin(), ufunc_hooks_.end(), [handle](const UFunctionHookEntry& e) {
+            return e.handle == handle;
+        });
 
-    if (it == ufunc_hooks_.end()) {
-        return LH_ERR_NOT_FOUND;
+        if (it == ufunc_hooks_.end()) {
+            return LH_ERR_NOT_FOUND;
+        }
+
+        ufunc_hooks_.erase(it, ufunc_hooks_.end());
+        unhooked_ufunc_cache_.clear();
     }
 
-    ufunc_hooks_.erase(it, ufunc_hooks_.end());
-    unhooked_ufunc_cache_.clear();
+    if (GetCurrentThreadId() != game_thread_id_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> dlock(ufunc_dispatch_mutex_);
+        ufunc_dispatch_cv_.wait(dlock, [this] { return active_ufunc_dispatches_ == 0; });
+    }
+
     return LH_OK;
 }
 
 void HookManager::set_function_name_resolver(FunctionNameResolver resolver) {
     std::lock_guard<std::mutex> lock(ufunc_mutex_);
+    has_custom_name_resolver_.store(static_cast<bool>(resolver), std::memory_order_release);
     name_resolver_ = std::move(resolver);
     unhooked_ufunc_cache_.clear();
 }
@@ -317,7 +331,7 @@ void HookManager::dispatch_process_event(
         return;
     }
 
-    if (!name_resolver_) {
+    if (!has_custom_name_resolver_.load(std::memory_order_acquire)) {
         static std::atomic<bool> s_logged_first_pe{false};
         if (!s_logged_first_pe.exchange(true, std::memory_order_relaxed)) {
             Logger::instance().info("Hooks", "First ProcessEvent entered.");
@@ -330,6 +344,7 @@ void HookManager::dispatch_process_event(
 
     std::vector<UFunctionHookEntry> matching_prefixes;
     std::vector<UFunctionHookEntry> matching_postfixes;
+    bool has_active_dispatch = false;
 
     {
         std::lock_guard<std::mutex> lock(ufunc_mutex_);
@@ -360,9 +375,28 @@ void HookManager::dispatch_process_event(
 
             if (matching_prefixes.empty() && matching_postfixes.empty()) {
                 unhooked_ufunc_cache_.insert(func);
+            } else {
+                std::lock_guard<std::mutex> dlock(ufunc_dispatch_mutex_);
+                ++active_ufunc_dispatches_;
+                has_active_dispatch = true;
             }
         }
     }
+
+    struct ActiveDispatchGuard {
+        std::mutex& mtx;
+        std::condition_variable& cv;
+        int32_t& count;
+        bool active;
+        ~ActiveDispatchGuard() {
+            if (!active) return;
+            {
+                std::lock_guard<std::mutex> dlock(mtx);
+                --count;
+            }
+            cv.notify_all();
+        }
+    } dispatch_guard{ufunc_dispatch_mutex_, ufunc_dispatch_cv_, active_ufunc_dispatches_, has_active_dispatch};
 
     bool skip_original = false;
     for (const auto& prefix : matching_prefixes) {

@@ -161,12 +161,9 @@ public sealed class PlayerService : IPlayerService, IDisposable
             return null;
         }
 
-        string name = player.TryGetStringProperty("PlayerName", out var pn) && !string.IsNullOrEmpty(pn)
-            ? pn
-            : player.GetName();
-        var location = GameObjectResolver.GetActorLocation(player);
-
         var statsComp = GetStatsComponent(player);
+        string name = ResolvePlayerName(player, statsComp);
+        var location = GameObjectResolver.GetActorLocation(player);
         float health = ReadFloat(statsComp, player, "health", "Health", 1.0f);
         float maxHealth = ReadFloat(statsComp, player, "MaxHealth", null, health <= 1.05f ? 1.0f : 100f);
         float stamina = ReadFloat(statsComp, player, "Stamina", "stamina", 1.0f);
@@ -320,6 +317,72 @@ public sealed class PlayerService : IPlayerService, IDisposable
         return statsComp.Address != player.Address
             && player.TryGetProperty<byte>(propName, out byte pb)
             && pb != 0;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="name"/> looks like a raw Unreal Engine object/actor
+    /// identifier (e.g. <c>BP_PlayerCharacter_C_2147463912</c>, <c>Default__*</c>, <c>SK_*</c>)
+    /// rather than a human-readable character name.
+    /// </summary>
+    public static bool IsRawUeActorName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return true;
+        }
+
+        string trimmed = name.Trim();
+        if (GameObjectResolver.IsRawUninitializedNpcName(trimmed))
+        {
+            return true;
+        }
+
+        return trimmed.StartsWith("BP_PlayerCharacter", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("BP_NPC", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Default__", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("SK_", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("_C_", StringComparison.Ordinal);
+    }
+
+    private static string ResolvePlayerName(UObject player, UObject? statsComp)
+    {
+        string? name = TryReadHumanName(statsComp, "Name", "DisplayName", "CharacterName", "PlayerName")
+            ?? TryReadHumanName(player, "PlayerName", "CharacterName", "DisplayName", "Name");
+        if (name != null)
+        {
+            return name;
+        }
+
+        var playerState = player.GetObjectProperty("PlayerState")
+            ?? GameObjectResolver.FindPlayerController()?.GetObjectProperty("PlayerState");
+        if (playerState != null && playerState.IsValid)
+        {
+            name = TryReadHumanName(playerState, "PlayerNamePrivate", "PlayerName", "Name");
+            if (name != null)
+            {
+                return name;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string? TryReadHumanName(UObject? source, params string[] propNames)
+    {
+        if (source == null || !source.IsValid)
+        {
+            return null;
+        }
+
+        foreach (string prop in propNames)
+        {
+            if (source.TryGetStringProperty(prop, out string value) && !IsRawUeActorName(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
     }
 
     private static UObject GetStatsComponent(UObject player)

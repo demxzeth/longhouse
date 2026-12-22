@@ -1,3 +1,4 @@
+using Longhouse.Butter;
 using Longhouse.Interop;
 using Longhouse.UE5;
 
@@ -51,10 +52,66 @@ internal static class GameObjectResolver
         return name.Contains(InitPawnClassName, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static readonly object CacheLock = new();
+    private static readonly Dictionary<string, nint> SingletonCache = new(StringComparer.Ordinal);
+
+    /// <summary>Clears cached singleton UObject pointers (call on save load / world transition).</summary>
+    public static void InvalidateCaches()
+    {
+        lock (CacheLock)
+        {
+            SingletonCache.Clear();
+        }
+    }
+
+    private static UObject? GetCachedSingleton(string key, Func<UObject?> resolver, Func<UObject, bool>? extraValidator = null)
+    {
+        if (!NativeHostBridge.IsInitialized)
+        {
+            return null;
+        }
+
+        nint cachedPtr;
+        lock (CacheLock)
+        {
+            SingletonCache.TryGetValue(key, out cachedPtr);
+        }
+
+        if (cachedPtr != 0 && NativeHostBridge.GetObjectClass(cachedPtr) != 0)
+        {
+            var cachedObj = new UObject(cachedPtr);
+            if (extraValidator == null || extraValidator(cachedObj))
+            {
+                return cachedObj;
+            }
+        }
+
+        var resolved = resolver();
+        if (resolved != null && resolved.IsValid && (extraValidator == null || extraValidator(resolved)))
+        {
+            lock (CacheLock)
+            {
+                SingletonCache[key] = resolved.Address;
+            }
+
+            return resolved;
+        }
+
+        lock (CacheLock)
+        {
+            SingletonCache.Remove(key);
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// Resolves the live <c>BP_PlayerCharacter_C</c>, explicitly ignoring <c>P_InitPawn_C</c>.
     /// </summary>
     public static UObject? FindPlayerCharacter()
+        => GetCachedSingleton(PlayerCharacterClassName, FindPlayerCharacterUncached, static obj => !IsInitPawn(obj));
+
+    private static UObject? FindPlayerCharacterUncached()
     {
         if (!NativeHostBridge.IsInitialized)
         {
@@ -62,7 +119,8 @@ internal static class GameObjectResolver
         }
 
         // Preferred path: PC_Player_C.PlayerCharacterReference
-        foreach (var pc in FindLiveInstances(PlayerControllerClassName))
+        var pc = FindPlayerController();
+        if (pc != null && pc.IsValid)
         {
             var playerRef = pc.GetObjectProperty("PlayerCharacterReference")
                 ?? pc.GetObjectProperty("AcknowledgedPawn")
@@ -86,39 +144,26 @@ internal static class GameObjectResolver
     }
 
     public static UObject? FindPlayerController()
-    {
-        if (!NativeHostBridge.IsInitialized)
-        {
-            return null;
-        }
-
-        return FindFirstLiveInstance(PlayerControllerClassName)
-            ?? FindFirstLiveInstance("PlayerController");
-    }
+        => GetCachedSingleton(PlayerControllerClassName, static () =>
+            FindFirstLiveInstance(PlayerControllerClassName)
+            ?? FindFirstLiveInstance("PlayerController"));
 
     public static UObject? FindGameMode()
-    {
-        if (!NativeHostBridge.IsInitialized)
-        {
-            return null;
-        }
-
-        return FindFirstLiveInstance(GameModeClassName)
+        => GetCachedSingleton(GameModeClassName, static () =>
+            FindFirstLiveInstance(GameModeClassName)
             ?? UWorldQuery.FindFirstLiveInstance(GameModeClassName, persistentLevelOnly: false)
-            ?? FindFirstLiveInstance("GameModeBase");
-    }
+            ?? FindFirstLiveInstance("GameModeBase"));
 
     public static UObject? FindGameInstance()
-    {
-        if (!NativeHostBridge.IsInitialized)
-        {
-            return null;
-        }
-
-        return UWorldQuery.FindFirstLiveInstance(GameInstanceClassName, persistentLevelOnly: false)
+        => GetCachedSingleton(GameInstanceClassName, static () =>
+            UWorldQuery.FindFirstLiveInstance(GameInstanceClassName, persistentLevelOnly: false)
             ?? UWorldQuery.FindFirstLiveInstance("BP_GameInstance_C", persistentLevelOnly: false)
-            ?? UWorldQuery.FindFirstLiveInstance("GameInstance", persistentLevelOnly: false);
-    }
+            ?? UWorldQuery.FindFirstLiveInstance("GameInstance", persistentLevelOnly: false));
+
+    public static UObject? FindSystemsManager()
+        => GetCachedSingleton("BP_SystemsManager_C", static () =>
+            FindFirstLiveInstance("BP_SystemsManager_C")
+            ?? UWorldQuery.FindFirstLiveInstance("BP_SystemsManager_C", persistentLevelOnly: false));
 
     public static UObject? GetStatsComponent(UObject? actor)
     {
@@ -171,11 +216,94 @@ internal static class GameObjectResolver
     }
 
     public static UObject? FindTimeManager()
-        => FindFirstLiveInstance(TimeManagerClassName);
+        => GetCachedSingleton(TimeManagerClassName, FindTimeManagerUncached);
+
+    private static UObject? FindTimeManagerUncached()
+    {
+        var candidates = new List<UObject>();
+        var seen = new HashSet<nint>();
+
+        void AddCandidate(UObject? obj)
+        {
+            if (obj != null && obj.IsValid && seen.Add(obj.Address))
+            {
+                candidates.Add(obj);
+            }
+        }
+
+        // Primary path (2.7.0.5): BP_SystemsManager_C.TimeManagerReference (ObjectProperty, off 624).
+        var sysMgr = FindSystemsManager();
+        if (sysMgr != null && sysMgr.IsValid)
+        {
+            AddCandidate(sysMgr.GetObjectProperty("TimeManagerReference"));
+        }
+
+        // Fallback: all live BP_TimeManager_C instances (including non-persistent level).
+        var instances = FindLiveInstances(TimeManagerClassName, persistentLevelOnly: false);
+        for (int i = 0; i < instances.Count; i++)
+        {
+            AddCandidate(instances[i]);
+        }
+
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates[0];
+        }
+
+        UObject? lastValid = null;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var inst = candidates[i];
+            if (!inst.IsValid)
+            {
+                continue;
+            }
+
+            lastValid = inst;
+            if ((inst.TryGetProperty("Time", out StGameTime st)
+                 || inst.TryGetProperty("ST_Time", out st)
+                 || inst.TryGetProperty("CurrentTime", out st)
+                 || inst.TryGetProperty("GameTime", out st))
+                && st.IsValid
+                && (st.Year > 1 || st.Season > 0 || st.NormalizedDay > 1))
+            {
+                return inst;
+            }
+
+            if ((inst.TryGetProperty<int>("Year", out int y) && y > 1)
+                || (inst.TryGetProperty<int>("Season", out int s) && s > 0)
+                || (inst.TryGetProperty<int>("Day", out int d) && d > 1))
+            {
+                return inst;
+            }
+        }
+
+        return lastValid;
+    }
 
     public static UObject? FindWeatherManager()
-        => FindFirstLiveInstance(WeatherManagerClassName)
-           ?? FindFirstLiveInstance("BP_Weather_C");
+        => GetCachedSingleton(WeatherManagerClassName, static () =>
+        {
+            // 2.7.0.5: BP_SystemsManager_C.WeatherSystemReference (off=560).
+            var sysMgr = FindSystemsManager();
+            if (sysMgr != null && sysMgr.IsValid)
+            {
+                var weatherRef = sysMgr.GetObjectProperty("WeatherSystemReference");
+                if (weatherRef != null && weatherRef.IsValid)
+                {
+                    return weatherRef;
+                }
+            }
+
+            return FindFirstLiveInstance(WeatherManagerClassName)
+                ?? UWorldQuery.FindFirstLiveInstance(WeatherManagerClassName, persistentLevelOnly: false)
+                ?? FindFirstLiveInstance("BP_Weather_C");
+        });
 
     /// <summary>
     /// Resolves the live HUD widget (<c>UI_HUD_C</c> in 2.7.x, <c>HUD_Player_C</c> in 2.1.x).
@@ -185,8 +313,9 @@ internal static class GameObjectResolver
            ?? UWorldQuery.FindFirstLiveInstance("HUD_Player_C", persistentLevelOnly: false);
 
     public static UObject? FindVillageManager()
-        => FindFirstLiveInstance(VillageManagerClassName)
-           ?? FindFirstLiveInstance("BP_SystemsManager_C");
+        => GetCachedSingleton(VillageManagerClassName, static () =>
+            FindFirstLiveInstance(VillageManagerClassName)
+            ?? FindSystemsManager());
 
     public static UObject? FindFirstLiveInstance(string className)
     {
@@ -223,6 +352,72 @@ internal static class GameObjectResolver
         }
 
         return Array.Empty<UObject>();
+    }
+
+    /// <summary>
+    /// Reads the live player character's <c>Ownership</c> byte (used in Medieval Dynasty 2.7.x
+    /// to identify player-owned NPCs and buildings).
+    /// </summary>
+    public static bool TryGetPlayerOwnership(out byte playerOwnership)
+    {
+        playerOwnership = 0;
+        var player = FindPlayerCharacter();
+        if (player == null || !player.IsValid || IsInitPawn(player))
+        {
+            return false;
+        }
+
+        return player.TryGetProperty<byte>("Ownership", out playerOwnership);
+    }
+
+    /// <summary>
+    /// Attempts to distinguish player-owned buildings from NPC town buildings in Medieval Dynasty
+    /// 2.1.x and 2.7.x (where <c>BP_MasterBuilding_C</c> is shared by both).
+    /// Returns <c>true</c> if explicitly player-owned, <c>false</c> if explicitly NPC/town-owned,
+    /// or <c>null</c> if ownership cannot be determined from live UE properties.
+    /// </summary>
+    public static bool? TryIsPlayerOwnedBuilding(UObject? building)
+    {
+        if (building == null || !building.IsValid)
+        {
+            return null;
+        }
+
+        // 2.7.0.5: BP_MasterBuilding_C.Ownership (ByteProperty) matches BP_PlayerCharacter_C.Ownership.
+        if (building.TryGetProperty<byte>("Ownership", out byte buildingOwn)
+            && TryGetPlayerOwnership(out byte playerOwn))
+        {
+            return buildingOwn == playerOwn;
+        }
+
+        foreach (string flagName in new[] { "bIsPlayerBuilding", "IsPlayerBuilding", "bPlayerBuilding", "PlayerOwned", "bIsOwnedByPlayer" })
+        {
+            if (building.TryGetProperty<byte>(flagName, out byte flag))
+            {
+                return flag != 0;
+            }
+        }
+
+        foreach (string npcFlag in new[] { "bIsNPCBuilding", "IsNPCBuilding", "bIsTownBuilding", "IsTownBuilding" })
+        {
+            if (building.TryGetProperty<byte>(npcFlag, out byte flag) && flag != 0)
+            {
+                return false;
+            }
+        }
+
+        // In some builds, player buildings belong to VillageID == 0 or have a non-empty custom owner/village tag.
+        if (building.TryGetProperty<int>("VillageID", out int villageId))
+        {
+            return villageId == 0;
+        }
+
+        if (building.TryGetProperty<int>("OwnerVillageID", out int ownerVillageId))
+        {
+            return ownerVillageId == 0;
+        }
+
+        return null;
     }
 
     public static GameVector3 GetActorLocation(UObject? actor)
