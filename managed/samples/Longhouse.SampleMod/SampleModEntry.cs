@@ -39,7 +39,7 @@ public sealed class SampleModEntry : ModBase
             settings.RegisterBool(
                 Context.Manifest.Id,
                 "EnableSeasonGreeting",
-                "Приветствие при смене сезона",
+                "Season change greeting",
                 _config.EnableSeasonGreeting,
                 newValue =>
                 {
@@ -51,7 +51,7 @@ public sealed class SampleModEntry : ModBase
             settings.RegisterFloat(
                 Context.Manifest.Id,
                 "StaminaMultiplier",
-                "Множитель выносливости",
+                "Stamina multiplier",
                 _config.StaminaMultiplier,
                 min: 0.5f,
                 max: 3.0f,
@@ -63,11 +63,11 @@ public sealed class SampleModEntry : ModBase
                     Logger.Info($"StaminaMultiplier updated to {newValue:F1}");
                 });
 
-            const string aboutCategory = "О моде / About";
+            const string aboutCategory = "About";
             settings.RegisterButton(
                 Context.Manifest.Id,
                 "AboutAuthor",
-                "Автор: demxzeth",
+                "Author: demxzeth",
                 () => OpenUrl("https://github.com/demxzeth"),
                 category: aboutCategory,
                 tooltip: "https://github.com/demxzeth");

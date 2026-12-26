@@ -549,7 +549,7 @@ void refresh_string_edit_ui_game_thread(void* /*user_data*/) {
         opt = g_edit_option_widget;
         tr = g_edit_text_right;
         if (g_edit_buffer.empty()) {
-            preview = L"<\u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u0442\u0435\u043A\u0441\u0442>|"; // "<введите текст>|"
+            preview = L"<type text>|";
         } else if (g_edit_is_password) {
             preview = std::wstring(g_edit_buffer.size(), L'*') + L"|";
         } else {
@@ -650,7 +650,7 @@ void open_dropdown_selector(const DropdownOptionBinding& binding) {
     int32_t idx = 0;
     create_vanilla_menu_button(
         host_menu, screen, scroll_box,
-        L"[\u0412\u044B\u0431\u043E\u0440] " + utf8_to_wide(label_utf8),
+        L"[Select] " + utf8_to_wide(label_utf8),
         tmpl, idx++, false);
 
     std::vector<DropdownChoiceButton> choices;
@@ -666,7 +666,7 @@ void open_dropdown_selector(const DropdownOptionBinding& binding) {
     }
 
     UObject* cancel_btn = create_vanilla_menu_button(
-        host_menu, screen, scroll_box, L"\u041E\u0442\u043C\u0435\u043D\u0430", tmpl, idx++, true);
+        host_menu, screen, scroll_box, L"Cancel", tmpl, idx++, true);
     if (cancel_btn) {
         choices.push_back(DropdownChoiceButton{cancel_btn, binding.mod_id, binding.key, -1});
     }
@@ -832,7 +832,7 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
                 main_menu,
                 g_mods_screen.load(std::memory_order_acquire),
                 scroll_box,
-                L"[!] \u0421\u0442\u0430\u0442\u0443\u0441: " + utf8_to_wide(d.status),
+                L"[!] Status: " + utf8_to_wide(d.status),
                 active_tmpl,
                 0,
                 false);
@@ -865,7 +865,7 @@ void populate_settings_panel(UObject* main_menu, UObject* scroll_box, const std:
             main_menu,
             g_mods_screen.load(std::memory_order_acquire),
             scroll_box,
-            L"\u0423 \u044D\u0442\u043E\u0433\u043E \u043C\u043E\u0434\u0430 \u043D\u0435\u0442 \u043D\u0430\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0435\u043C\u044B\u0445 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u043E\u0432",
+            L"This mod has no configurable settings",
             active_tmpl,
             0,
             false);
@@ -1267,11 +1267,11 @@ void open_mods_screen(UObject* host_menu, bool is_pause_menu) {
     }
 
     UObject* reset_btn = create_vanilla_menu_button(
-        host_menu, screen, left_main, L"\u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E", tmpl, idx++, true); // "По умолчанию"
+        host_menu, screen, left_main, L"Defaults", tmpl, idx++, true);
     g_reset_button.store(reset_btn, std::memory_order_release);
 
     UObject* back_btn = create_vanilla_menu_button(
-        host_menu, screen, left_main, L"\u041D\u0430\u0437\u0430\u0434", tmpl, idx++, true);
+        host_menu, screen, left_main, L"Back", tmpl, idx++, true);
     g_back_button.store(back_btn, std::memory_order_release);
 
     g_active_host_menu.store(host_menu, std::memory_order_release);
@@ -1473,7 +1473,7 @@ void inject_mods_button(UObject* main_menu_obj) {
 
     UObject* text_field = nullptr;
     read_prop(new_btn, btn_cls, "TextField", text_field);
-    convert_and_set_ftext(new_btn, btn_cls, "Text", text_field, L"\u041C\u043E\u0434\u044B");
+    convert_and_set_ftext(new_btn, btn_cls, "Text", text_field, L"Mods");
 
     auto call_void = [&](const char* fn_name) {
         if (UFunction* fn = ue.find_function(btn_cls, fn_name)) {
@@ -1516,7 +1516,7 @@ void inject_pause_mods_button(UObject* pause_menu_obj) {
         pause_menu_obj,
         pause_menu_obj,
         main_vbox,
-        L"\u041C\u043E\u0434\u044B", // "Моды"
+        L"Mods",
         settings_btn,
         idx,
         true);

@@ -2391,11 +2391,11 @@ void notif_thread_proc() {
 
                 const int btn_h = 40;
                 const int btn_y = foot_y + 6;
-                std::string close_lbl = modal.close_btn.empty() ? std::string("\xD0\x97\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8C") : modal.close_btn; // "Закрыть"
+                std::string close_lbl = modal.close_btn.empty() ? std::string("Close") : modal.close_btn;
                 if (close_lbl.find("Esc") == std::string::npos) {
                     close_lbl += " [Esc]";
                 }
-                std::string primary_lbl = modal.primary_btn.empty() ? std::string("\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB9\xD1\x82\xD0\xB8 \xD0\xBE\xD0\xB1\xD1\x83\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5") : modal.primary_btn; // "Пройти обучение"
+                std::string primary_lbl = modal.primary_btn.empty() ? std::string("Start Tutorial") : modal.primary_btn;
                 if (primary_lbl.find("Enter") == std::string::npos) {
                     primary_lbl += " [Enter]";
                 }
@@ -2423,18 +2423,18 @@ void notif_thread_proc() {
                     if (cur_idx + 1 < total_pages) {
                         const int next_w = 195;
                         rx -= next_w;
-                        draw_btn(rx, btn_y, next_w, btn_h, "\xD0\x94\xD0\xB0\xD0\xBB\xD0\xB5\xD0\xB5 [\xE2\x86\x92 / Enter]", 1, true); // "Далее [→ / Enter]"
+                        draw_btn(rx, btn_y, next_w, btn_h, "Next [\xE2\x86\x92 / Enter]", 1, true);
                     } else {
                         const int done_w = 180;
                         rx -= done_w;
-                        draw_btn(rx, btn_y, done_w, btn_h, "\xD0\x93\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD0\xBE [Enter]", 4, true); // "Готово [Enter]"
+                        draw_btn(rx, btn_y, done_w, btn_h, "Done [Enter]", 4, true);
                     }
 
                     if (cur_idx > 0) {
                         rx -= 12;
                         const int prev_w = 155;
                         rx -= prev_w;
-                        draw_btn(rx, btn_y, prev_w, btn_h, "[\xE2\x86\x90] \xD0\x9D\xD0\xB0\xD0\xB7\xD0\xB0\xD0\xB4", 2, false); // "[←] Назад"
+                        draw_btn(rx, btn_y, prev_w, btn_h, "[\xE2\x86\x90] Back", 2, false);
                     }
                 }
             }
